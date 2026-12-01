@@ -22,12 +22,10 @@ import { Button } from "@components/Button";
 import { CodeBlock } from "@components/CodeBlock";
 import { Flex } from "@components/Flex";
 import { Heading } from "@components/Heading";
-import { Paragraph } from "@components/Paragraph";
 import { SettingsTab, wrapTab } from "@components/settings/tabs/BaseTab";
 import { findPatchTarget, PatchTarget } from "@debug/testPatch";
 import { debounce } from "@shared/debounce";
 import { copyWithToast } from "@utils/discord";
-import { Margins } from "@utils/margins";
 import { Patch, PatchReplacement } from "@utils/types";
 import { React, TextInput, useMemo, useState } from "@webpack/common";
 
@@ -150,14 +148,9 @@ function PatchHelper() {
 
     return (
         <SettingsTab>
-            <Heading className={Margins.top16}>Patch Helper</Heading>
-            <Paragraph className={Margins.bottom16}>
-                A developer tool to help you create patches for TrashCord plugins.
-            </Paragraph>
-
-            <Flex flexDirection="column" gap={16}>
+            <Flex flexDirection="column" gap={24}>
                 <Flex flexDirection="column" gap={8}>
-                    <Heading>Full Patch</Heading>
+                    <Heading tag="h4">Full patch</Heading>
                     <FullPatchInput onPatch={onFullPatch} />
                 </Flex>
 
