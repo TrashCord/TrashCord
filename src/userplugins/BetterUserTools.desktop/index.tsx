@@ -9,7 +9,6 @@ import { definePluginSettings } from "@api/Settings";
 import { getUserSettingLazy } from "@api/UserSettings";
 import { UserAreaButton } from "@api/UserArea";
 import { Devs } from "@utils/constants";
-import { Logger } from "@utils/Logger";
 import definePlugin, { OptionType } from "@utils/types";
 import { findByPropsLazy } from "@webpack";
 import { Heading } from "@components/Heading";
@@ -55,6 +54,11 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: true
     },
+    micLoopbackAutoDeafen: {
+        description: "Automatically deafen yourself while Mic Test Loopback is active",
+        type: OptionType.BOOLEAN,
+        default: false
+    },
     _otrSection: {
         type: OptionType.COMPONENT,
         description: "",
@@ -76,8 +80,6 @@ const settings = definePluginSettings({
         default: false
     }
 });
-
-const log = new Logger("BetterUserTools");
 
 let loopbackActive = false;
 let selfDeafenedByPlugin = false;
@@ -104,12 +106,11 @@ function getVoiceActions(): LoopbackActions | null {
             return null;
         }
         return actions;
-    } catch (err) {
+    } catch {
         if (!missingModuleNotified) {
             missingModuleNotified = true;
-            showToast({ text: "Mic test unavailable (see console)", variant: "critical" });
+            showToast({ text: "Mic test unavailable", variant: "critical" });
         }
-        log.error("Failed to resolve VoiceActions", err);
         return null;
     }
 }
@@ -126,7 +127,7 @@ async function enableLoopback() {
     try {
         await actions.setLoopback("mic_test", true);
         loopbackActive = true;
-        if (isInVoiceChannel() && !MediaEngineStore.isSelfDeaf()) {
+        if (settings.store.micLoopbackAutoDeafen && isInVoiceChannel() && !MediaEngineStore.isSelfDeaf()) {
             await actions.toggleSelfDeaf();
             selfDeafenedByPlugin = true;
         } else {
@@ -134,8 +135,7 @@ async function enableLoopback() {
         }
         showToast({ text: "Mic Test Loopback - Enabled", variant: "success" });
         return true;
-    } catch (err) {
-        log.error("Failed to enable loopback", err);
+    } catch {
         showToast({ text: "Failed to start Mic Test Loopback", variant: "critical" });
         return false;
     }
@@ -156,8 +156,7 @@ async function disableLoopback(silent = false) {
         }
         selfDeafenedByPlugin = false;
         if (!silent) showToast({ text: "Mic Test Loopback - Disabled", variant: "critical" });
-    } catch (err) {
-        log.error("Failed to disable loopback", err);
+    } catch {
         if (!silent) showToast({ text: "Failed to stop Mic Test Loopback", variant: "critical" });
     }
 }
@@ -242,8 +241,7 @@ function OffTheRadarButton() {
             if (otrState.enabled) await applyOtrDisable();
             else await applyOtrEnable();
             forceUpdate();
-        } catch (err) {
-            log.error("OffTheRadar toggle failed", err);
+        } catch {
             showToast({ text: "OffTheRadar toggle failed", variant: "critical" });
         }
     };
@@ -303,14 +301,12 @@ export default definePlugin({
     async start() {
         await loadOtrState();
         if (settings.store.offTheRadarEnabled && otrState.enabled) await applyOtrEnable();
-        setTimeout(() => {
-            Vencord.Api.UserArea.addUserAreaButton("better-user-tools-mic-loopback", () =>
-                settings.store.micLoopbackEnabled && settings.store.micLoopbackButton ? <MicLoopbackButton /> : null
-            );
-            Vencord.Api.UserArea.addUserAreaButton("better-user-tools-off-the-radar", () =>
-                settings.store.offTheRadarEnabled && settings.store.offTheRadarButton ? <OffTheRadarButton /> : null
-            );
-        }, 500);
+        Vencord.Api.UserArea.addUserAreaButton("better-user-tools-mic-loopback", () =>
+            settings.store.micLoopbackEnabled && settings.store.micLoopbackButton ? <MicLoopbackButton /> : null
+        );
+        Vencord.Api.UserArea.addUserAreaButton("better-user-tools-off-the-radar", () =>
+            settings.store.offTheRadarEnabled && settings.store.offTheRadarButton ? <OffTheRadarButton /> : null
+        );
     },
 
     stop() {
