@@ -1,4 +1,8 @@
-/* MallCord CompactCompose - slimmer message bar */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 [class*="channelTextArea"] {
     margin-top: 0 !important;
     margin-bottom: 6px !important;

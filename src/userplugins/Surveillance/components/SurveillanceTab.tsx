@@ -31,7 +31,23 @@ interface CachedUser {
 const EVENT_PAGE_SIZE = 100;
 const SEARCH_RESULT_LIMIT = 30;
 const TARGET_LIST_LIMIT = 50;
+const SEARCH_DEBOUNCE = 150;
 const cl = classNameFactory("vc-surveillance-");
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", second: "numeric"
+});
+
+function useDebounced<T>(value: T, delay = SEARCH_DEBOUNCE) {
+    const [debounced, setDebounced] = useState(value);
+
+    useEffect(() => {
+        const timer = setTimeout(() => setDebounced(value), delay);
+        return () => clearTimeout(timer);
+    }, [value, delay]);
+
+    return debounced;
+}
 
 const filterOptions: Array<{ label: string; value: EventFilter; }> = [
     { label: "All", value: "all" },
@@ -93,13 +109,6 @@ const isCachedUser = (value: unknown): value is CachedUser => {
     return typeof user.id === "string" && typeof user.username === "string";
 };
 
-const getCachedUsers = () => {
-    const users = UserStore.getUsers?.();
-    if (typeof users !== "object" || users == null) return [];
-
-    return Object.values(users).filter(isCachedUser);
-};
-
 const areStringArraysEqual = (first: string[], second: string[]) =>
     first.length === second.length && first.every((value, index) => value === second[index]);
 
@@ -113,23 +122,31 @@ const eventMatchesFilter = (event: SurveillanceEvent, filter: EventFilter) => {
     return event.type.startsWith(filter);
 };
 
-const eventMatchesQuery = (event: SurveillanceEvent, query: string) => {
-    if (!query) return true;
+const haystackCache = new WeakMap<SurveillanceEvent, string>();
 
-    return [
-        event.username,
-        event.userId,
-        event.details,
-        event.channelName,
-        event.guildName,
-        event.content,
-        event.before,
-        event.after,
-    ].some(part => part?.toLowerCase().includes(query));
+const getHaystack = (event: SurveillanceEvent) => {
+    let haystack = haystackCache.get(event);
+    if (haystack === undefined) {
+        haystack = [
+            event.username,
+            event.userId,
+            event.details,
+            event.channelName,
+            event.guildName,
+            event.content,
+            event.before,
+            event.after,
+        ].filter(Boolean).join("\n").toLowerCase();
+        haystackCache.set(event, haystack);
+    }
+    return haystack;
 };
 
+const eventMatchesQuery = (event: SurveillanceEvent, query: string) =>
+    !query || getHaystack(event).includes(query);
+
 const formatTime = (timestamp: number) =>
-    new Date(timestamp).toLocaleString();
+    timeFormat.format(timestamp);
 
 const formatLabel = (label: string) =>
     label.replace(/[A-Z]/g, match => ` ${match}`).replace(/^./, match => match.toUpperCase());
@@ -422,7 +439,7 @@ function Stat({ label, value }: { label: string; value: number; }) {
     );
 }
 
-function EventRow({ event }: { event: SurveillanceEvent; }) {
+const EventRow = React.memo(function EventRow({ event }: { event: SurveillanceEvent; }) {
     const channel = !event.channelName && event.channelId ? ChannelStore.getChannel(event.channelId) : undefined;
     const guild = !event.guildName && event.guildId ? GuildStore.getGuild(event.guildId) : undefined;
     const location = [
@@ -452,19 +469,27 @@ function EventRow({ event }: { event: SurveillanceEvent; }) {
             </div>
         </button>
     );
-}
+});
 
 interface EventTimelineProps {
     events: SurveillanceEvent[];
     label: string;
     emptyText: string;
+    resetKey: string;
 }
 
-function EventTimeline({ events, label, emptyText }: EventTimelineProps) {
+function EventTimeline({ events, label, emptyText, resetKey }: EventTimelineProps) {
+    const scrollRef = React.useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }, [resetKey]);
+
     if (!events.length) return <div className={classes(cl("timeline"), cl("empty"))}>{emptyText}</div>;
 
     return (
         <div
+            ref={scrollRef}
             className={classes(cl("timeline"), cl("timeline-scroll"))}
             role="region"
             aria-label={label}
@@ -481,7 +506,7 @@ function EventTimeline({ events, label, emptyText }: EventTimelineProps) {
 }
 
 function SurveillanceTab() {
-    const [events, setEvents] = useState<SurveillanceEvent[]>(getEvents());
+    const [events, setEvents] = useState<SurveillanceEvent[]>(getEvents);
     const [page, setPage] = useState<SurveillancePage>("user");
     const [targets, setLocalTargets] = useState(getTargets());
     const [serverTargets, setLocalServerTargets] = useState(getServerTargets());
@@ -495,16 +520,23 @@ function SurveillanceTab() {
     const [query, setQuery] = useState("");
     const [filter, setFilter] = useState<EventFilter>("all");
     const [visibleEventCount, setVisibleEventCount] = useState(EVENT_PAGE_SIZE);
+    const debouncedQuery = useDebounced(query);
+    const debouncedUserSearch = useDebounced(userSearch);
+    const debouncedServerSearch = useDebounced(serverSearch);
     const guildIds = useStateFromStores([GuildStore], () => GuildStore.getGuildsArray().map(guild => guild.id), [], areStringArraysEqual);
 
     useEffect(() => {
-        void loadEvents(settings.store.maxEvents).then(() => setEvents(getEvents()));
+        let active = true;
+        void loadEvents(settings.store.maxEvents).then(() => {
+            if (active) setEvents(getEvents());
+        });
 
         const unsubscribeEvents = subscribe(() => setEvents(getEvents()));
         const unsubscribeTargets = subscribeTargets(() => setLocalTargets([...getTargets()]));
         const unsubscribeServerTargets = subscribeServerTargets(() => setLocalServerTargets([...getServerTargets()]));
 
         return () => {
+            active = false;
             unsubscribeEvents();
             unsubscribeTargets();
             unsubscribeServerTargets();
@@ -513,7 +545,7 @@ function SurveillanceTab() {
 
     useEffect(() => {
         setVisibleEventCount(EVENT_PAGE_SIZE);
-    }, [filter, page, query]);
+    }, [filter, page, debouncedQuery]);
 
     const targetIds = useMemo(() => new Set(targets), [targets]);
     const serverTargetIds = useMemo(() => new Set(serverTargets), [serverTargets]);
@@ -525,9 +557,9 @@ function SurveillanceTab() {
     );
 
     const filteredEvents = useMemo(() => {
-        const normalizedQuery = query.toLowerCase();
+        const normalizedQuery = debouncedQuery.trim().toLowerCase();
         return scopedEvents.filter(event => eventMatchesFilter(event, filter) && eventMatchesQuery(event, normalizedQuery));
-    }, [filter, query, scopedEvents]);
+    }, [filter, debouncedQuery, scopedEvents]);
 
     const visibleEvents = useMemo(() =>
         filteredEvents.slice(0, visibleEventCount),
@@ -554,14 +586,18 @@ function SurveillanceTab() {
     }, [scopedEvents]);
 
     const userSearchResults = useMemo(() => {
-        const search = userSearch.trim().toLowerCase();
+        const search = debouncedUserSearch.trim().toLowerCase();
         if (page !== "user" || targetPanelCollapsed || !search) return { matches: [], total: 0 };
 
         const matches: CachedUser[] = [];
         let total = 0;
 
-        for (const user of getCachedUsers()) {
-            if (targetIds.has(user.id)) continue;
+        const users = UserStore.getUsers?.();
+        if (typeof users !== "object" || users == null) return { matches, total };
+
+        for (const id in users) {
+            const user: unknown = users[id];
+            if (!isCachedUser(user) || targetIds.has(user.id)) continue;
             if (
                 !user.id.includes(search)
                 && !user.username.toLowerCase().includes(search)
@@ -573,10 +609,10 @@ function SurveillanceTab() {
         }
 
         return { matches, total };
-    }, [page, targetIds, targetPanelCollapsed, userSearch]);
+    }, [page, targetIds, targetPanelCollapsed, debouncedUserSearch]);
 
     const serverSearchResults = useMemo(() => {
-        const search = serverSearch.trim().toLowerCase();
+        const search = debouncedServerSearch.trim().toLowerCase();
         if (page !== "server" || targetPanelCollapsed) return { matches: [], total: 0 };
 
         const matches: string[] = [];
@@ -594,7 +630,7 @@ function SurveillanceTab() {
         }
 
         return { matches, total };
-    }, [guildIds, page, serverSearch, serverTargetIds, targetPanelCollapsed]);
+    }, [guildIds, page, debouncedServerSearch, serverTargetIds, targetPanelCollapsed]);
 
     const userMatches = userSearchResults.matches;
     const serverMatches = serverSearchResults.matches;
@@ -670,7 +706,7 @@ function SurveillanceTab() {
         setCollapsedPages(current => ({ ...current, [page]: !current[page] }));
     };
 
-    const showSearchHint = page === "user" && !userSearch.trim();
+    const showSearchHint = page === "user" && !debouncedUserSearch.trim();
 
     const searchMeta = `${resultCount} shown${totalAvailable > SEARCH_RESULT_LIMIT ? ` of ${totalAvailable}` : ""}`;
 
@@ -830,10 +866,11 @@ function SurveillanceTab() {
                         ))}
                     </div>
                     <EventTimeline
-                        key={JSON.stringify([page, filter, query])}
+                        key={`${page}:${filter}`}
                         events={visibleEvents}
                         label={`${pageHeading} Timeline`}
                         emptyText={pageEmpty}
+                        resetKey={debouncedQuery}
                     />
                     {filteredEvents.length > visibleEvents.length ? (
                         <div className={cl("timeline-footer")}>

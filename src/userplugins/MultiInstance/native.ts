@@ -9,7 +9,7 @@ import { prepareSession } from "../DiscordHardened/nativeSession";
 import { addContentPolicy } from "../DiscordHardened/policy";
 import { RendererSettings } from "@main/settings";
 import { app, BrowserWindow, nativeImage, session, shell } from "electron";
-import DiscordIcon from "file://../../../browser/icon.png?base64";
+import DiscordIcon from "file://../../../browser/icons/icon-256.png?base64";
 import { join } from "path";
 
 export interface NativeResult {

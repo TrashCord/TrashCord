@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 .qs-quickcss-append-button {
     background-color: inherit !important; /* Button.Looks.FILLED paints a brand background inside the code block */
     padding: 0;

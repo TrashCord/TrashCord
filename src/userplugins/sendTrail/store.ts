@@ -9,11 +9,14 @@ import { showNotification } from "@api/Notifications";
 import { makeLazy } from "@utils/lazy";
 import { sleep } from "@utils/misc";
 import { React, UserStore } from "@webpack/common";
-import type { DispatchWithoutAction } from "react";
 
 import type { SentTrailMediaItem, SentTrailRecord } from "./types";
 
+type Signal = (removed?: Set<string>) => void;
+
 const STORAGE_PREFIX = "kamidere-send-trail:";
+const CACHE_LIMIT = 200;
+const RECOVERY_BATCH = 250;
 const getLegacyStore = makeLazy(() => DataStore.createStore(IS_REPORTER ? "VencordDataReporter" : "VencordData", "VencordStore"));
 const getStore = makeLazy(() => {
     const databaseName = IS_REPORTER ? "SendTrailDataReporter" : "SendTrailData";
@@ -37,145 +40,216 @@ const getStore = makeLazy(() => {
     return retryStore;
 });
 const migrations = new Map<string, Promise<void>>();
-const signals = new Set<DispatchWithoutAction>();
-const recordCache = new Map<string, SentTrailRecord[]>();
+const knownKeys = new Map<string, Set<string>>();
+const loadingKeys = new Map<string, Promise<Set<string>>>();
+const signals = new Set<Signal>();
+const recordCache = new Map<string, SentTrailRecord>();
+const pendingWrites = new Map<string, Promise<void>>();
+let generation = 0;
 
-function getCachedRecords(userId: string | null) {
-    if (!userId) return [];
-    return recordCache.get(userId) ?? [];
-}
-
-function setCachedRecords(userId: string | null, records: SentTrailRecord[]) {
-    if (!userId) return;
-    recordCache.set(userId, records);
+function isLostFile(error: unknown) {
+    return error instanceof DOMException && error.name === "NotReadableError" && error.message.includes("irrecoverable");
 }
 
 function sameMedia(left: SentTrailMediaItem, right: SentTrailMediaItem) {
     return left.source === right.source && left.kind === right.kind && left.url === right.url;
 }
 
-export function hasSentTrailRecord(userId: string | null, channelId: string, messageId: string) {
-    if (!userId) return false;
-    return getCachedRecords(userId).some(record => record.channelId === channelId && record.messageId === messageId);
-}
-
-export function mayHaveSentTrailRecord(userId: string | null, channelId: string, messageId: string) {
-    if (!userId) return false;
-    const cached = recordCache.get(userId);
-    return !cached || cached.some(record => record.channelId === channelId && record.messageId === messageId);
-}
-
-function emit() {
-    signals.forEach(signal => signal());
-}
-
 function getStorageKey(userId: string) {
     return `${STORAGE_PREFIX}${userId}`;
 }
 
+function getRecordKey(userId: string, channelId: string, messageId: string) {
+    return `${STORAGE_PREFIX}${userId}:${channelId}:${messageId}`;
+}
+
+function getRecordRange(userId: string) {
+    const prefix = `${STORAGE_PREFIX}${userId}:`;
+    return IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+}
+
+function emit(removed?: Set<string>) {
+    for (const signal of signals) signal(removed);
+}
+
+function remember(key: string, record: SentTrailRecord) {
+    recordCache.delete(key);
+    recordCache.set(key, record);
+    if (recordCache.size > CACHE_LIMIT) recordCache.delete(recordCache.keys().next().value!);
+}
+
 function migrateRecords(userId: string) {
     let migration = migrations.get(userId);
-    if (!migration) {
-        migration = (async () => {
-            const key = getStorageKey(userId);
-            if ((await DataStore.keys<string>(getStore())).includes(key)) return;
-            let unreadable = false;
-            const records = await DataStore.get<SentTrailRecord[]>(key, getLegacyStore()).catch((error: unknown) => {
-                if (!(error instanceof DOMException) || (error.name !== "UnknownError" && (error.name !== "NotReadableError" || !error.message.includes("irrecoverable")))) throw error;
-                unreadable = true;
-                return getCachedRecords(userId);
-            });
-            await updateRecords(userId, existing => existing ?? records ?? []);
-            if (unreadable) {
-                void showNotification({
-                    title: "Send Trail uses a separate archive",
-                    body: "The previous history could not be read and was left unchanged. New messages will be saved in a separate archive.",
-                });
-            }
-        })().catch((error: unknown) => {
-            migrations.delete(userId);
-            throw error;
+    if (migration) return migration;
+
+    migration = (async () => {
+        const key = getStorageKey(userId);
+        let lost = false;
+        const current = await DataStore.get<SentTrailRecord[] | true>(key, getStore()).catch((error: unknown) => {
+            if (!isLostFile(error)) throw error;
+            lost = true;
+            return undefined;
         });
-        migrations.set(userId, migration);
-    }
+        if (current === true) return;
+
+        let unreadable = false;
+        const records = Array.isArray(current) || lost ? current : await DataStore.get<SentTrailRecord[]>(key, getLegacyStore()).catch((error: unknown) => {
+            if (!(error instanceof DOMException) || (error.name !== "UnknownError" && !isLostFile(error))) throw error;
+            unreadable = true;
+            return undefined;
+        });
+
+        await getStore()("readwrite", store => {
+            if (Array.isArray(records)) for (const record of records)
+                store.put(record, getRecordKey(userId, record.channelId, record.messageId));
+            store.put(true, key);
+            return DataStore.promisifyRequest(store.transaction);
+        });
+
+        if (unreadable || lost) {
+            void showNotification({
+                title: "Send Trail uses a separate archive",
+                body: "The previous history could not be read and was left unchanged. New messages will be saved in a separate archive.",
+            }).catch(() => { });
+        }
+    })().catch((error: unknown) => {
+        migrations.delete(userId);
+        throw error;
+    });
+    migrations.set(userId, migration);
     return migration;
 }
 
-async function updateRecords(userId: string, updater: (records: SentTrailRecord[] | undefined) => SentTrailRecord[] | undefined) {
-    const key = getStorageKey(userId);
-    let recovered = false;
-    await getStore()("readwrite", store => new Promise<void>((resolve, reject) => {
-        recovered = false;
+function loadKeys(userId: string) {
+    const known = knownKeys.get(userId);
+    if (known) return Promise.resolve(known);
+
+    let loading = loadingKeys.get(userId);
+    if (loading) return loading;
+
+    const run = generation;
+    loading = migrateRecords(userId)
+        .then(() => getStore()("readonly", store => DataStore.promisifyRequest(store.getAllKeys(getRecordRange(userId)) as IDBRequest<string[]>)))
+        .then(keys => {
+            const set = knownKeys.get(userId) ?? new Set<string>();
+            for (const key of keys) set.add(key);
+            if (run === generation) knownKeys.set(userId, set);
+            return set;
+        })
+        .finally(() => {
+            if (loadingKeys.get(userId) === loading) loadingKeys.delete(userId);
+        });
+    loadingKeys.set(userId, loading);
+    return loading;
+}
+
+function track(key: string, promise: Promise<void>) {
+    pendingWrites.set(key, promise);
+    const clear = () => {
+        if (pendingWrites.get(key) === promise) pendingWrites.delete(key);
+    };
+    promise.then(clear, clear);
+    return promise;
+}
+
+function putRecord(key: string, record: SentTrailRecord) {
+    return getStore()("readwrite", store => {
+        store.put(record, key);
+        return DataStore.promisifyRequest(store.transaction);
+    });
+}
+
+function updateRecord(key: string, updater: (current: SentTrailRecord | undefined) => SentTrailRecord | undefined) {
+    return getStore()("readwrite", store => new Promise<SentTrailRecord | undefined>((resolve, reject) => {
+        let result: SentTrailRecord | undefined;
         const request = store.get(key);
-        void DataStore.promisifyRequest(store.transaction).then(resolve, (error: unknown) =>
-            reject(error ?? new Error("Could not update Send Trail history.")));
-        store.transaction.onerror = (event: Event) => {
-            if (event.target instanceof IDBRequest) reject(event.target.error);
-        };
         request.onsuccess = request.onerror = (event: Event) => {
-            const { error } = request;
-            if (error) {
-                if (error.name !== "NotReadableError" || !error.message.includes("irrecoverable")) return;
+            if (request.error) {
+                if (!isLostFile(request.error)) return;
                 event.preventDefault();
-                event.stopPropagation();
-                recovered = true;
             }
             try {
-                const existing: SentTrailRecord[] | undefined = recovered ? [...getCachedRecords(userId)] : request.result;
-                const records = updater(existing);
-                if (records !== undefined || recovered) store.put(records ?? existing, key);
+                result = updater(request.error ? recordCache.get(key) : request.result);
+                if (result) store.put(result, key);
             } catch (error) {
+                store.transaction.abort();
                 reject(error);
             }
         };
+        DataStore.promisifyRequest(store.transaction).then(() => resolve(result), reject);
     }));
+}
 
-    if (recovered) {
-        void showNotification({
-            title: "Send Trail tracking restored",
-            body: "The saved history was damaged. Tracking has resumed using the entries still available in memory. Earlier entries may be missing.",
-        });
-    }
+function deleteKeys(keys: string[]) {
+    return getStore()("readwrite", store => {
+        for (const key of keys) store.delete(key);
+        return DataStore.promisifyRequest(store.transaction);
+    });
+}
+
+export function hasSentTrailRecord(userId: string | null, channelId: string, messageId: string) {
+    return !!userId && knownKeys.get(userId)?.has(getRecordKey(userId, channelId, messageId)) === true;
+}
+
+export function mayHaveSentTrailRecord(userId: string | null, channelId: string, messageId: string) {
+    if (!userId) return false;
+    const known = knownKeys.get(userId);
+    const key = getRecordKey(userId, channelId, messageId);
+    return !known || known.has(key) || pendingWrites.has(key);
 }
 
 export async function getSentTrailRecords(userId: string | null) {
     if (!userId) return [];
+    const run = generation;
     await migrateRecords(userId);
-    const records = await DataStore.get<SentTrailRecord[]>(getStorageKey(userId), getStore()).catch(async (error: unknown) => {
-        if (!(error instanceof DOMException) || error.name !== "NotReadableError" || !error.message.includes("irrecoverable")) throw error;
-        let recovered: SentTrailRecord[] = [];
-        await updateRecords(userId, existing => { recovered = existing ?? []; });
-        return recovered;
-    });
-    const nextRecords = records ?? [];
-    setCachedRecords(userId, nextRecords);
-    return nextRecords;
+
+    const range = getRecordRange(userId);
+    const records = await getStore()("readonly", store => DataStore.promisifyRequest(store.getAll(range) as IDBRequest<SentTrailRecord[]>))
+        .catch(async (error: unknown) => {
+            if (!isLostFile(error)) throw error;
+            const keys = await getStore()("readonly", store => DataStore.promisifyRequest(store.getAllKeys(range) as IDBRequest<string[]>));
+            const recovered: SentTrailRecord[] = [];
+            for (let offset = 0; offset < keys.length; offset += RECOVERY_BATCH) {
+                const batch = await Promise.all(keys.slice(offset, offset + RECOVERY_BATCH).map(key =>
+                    DataStore.get<SentTrailRecord>(key, getStore()).catch(() => recordCache.get(key))));
+                for (const record of batch) if (record) recovered.push(record);
+            }
+            return recovered;
+        });
+
+    records.sort((left, right) => right.timestamp - left.timestamp);
+
+    if (run === generation) {
+        const set = knownKeys.get(userId) ?? new Set<string>();
+        for (const record of records) set.add(getRecordKey(userId, record.channelId, record.messageId));
+        knownKeys.set(userId, set);
+        for (let index = Math.min(records.length, CACHE_LIMIT) - 1; index >= 0; index--) {
+            const record = records[index];
+            remember(getRecordKey(userId, record.channelId, record.messageId), record);
+        }
+    }
+
+    return records;
 }
 
-export async function appendSentTrailRecord(record: SentTrailRecord) {
+export function appendSentTrailRecord(record: SentTrailRecord) {
     const userId = UserStore.getCurrentUser()?.id;
-    if (!userId) return;
-    await migrateRecords(userId);
-    let nextRecords = getCachedRecords(userId);
+    if (!userId) return Promise.resolve();
+    const key = getRecordKey(userId, record.channelId, record.messageId);
+    return track(key, writeRecord(userId, key, record));
+}
 
-    await updateRecords(userId, existing => {
-        const records = existing ?? [];
-        const index = records.findIndex(item => item.channelId === record.channelId && item.messageId === record.messageId);
+async function writeRecord(userId: string, key: string, record: SentTrailRecord) {
+    const run = generation;
+    const keys = await loadKeys(userId);
 
-        if (index === -1) {
-            records.unshift(record);
-            if (records.length > 1 && records[1].timestamp > record.timestamp) {
-                records.sort((left, right) => right.timestamp - left.timestamp);
-            }
-        } else {
-            records[index] = { ...records[index], ...record };
-        }
+    let next: SentTrailRecord | undefined = record;
+    if (keys.has(key)) next = await updateRecord(key, current => current ? { ...current, ...record } : record);
+    else await putRecord(key, record);
 
-        nextRecords = records;
-        return records;
-    });
-
-    setCachedRecords(userId, nextRecords);
+    if (!next || run !== generation) return;
+    keys.add(key);
+    remember(key, next);
     emit();
 }
 
@@ -188,24 +262,18 @@ export async function mergeSentTrailRecordMedia(
     const userId = UserStore.getCurrentUser()?.id;
     if (!userId || media.length === 0) return;
 
-    const cached = recordCache.get(userId);
-    if (cached) {
-        const known = cached.find(record => record.channelId === channelId && record.messageId === messageId);
-        if (!known || media.every(item => known.media.some(existing => sameMedia(existing, item)))) return;
-    }
+    const key = getRecordKey(userId, channelId, messageId);
+    await pendingWrites.get(key)?.catch(() => { });
+    if (!(await loadKeys(userId)).has(key)) return;
 
-    await migrateRecords(userId);
+    const cached = recordCache.get(key);
+    if (cached && media.every(item => cached.media.some(existing => sameMedia(existing, item)))) return;
 
-    let nextRecords: SentTrailRecord[] | undefined;
+    const run = generation;
+    const next = await updateRecord(key, current => {
+        if (!current) return;
 
-    await updateRecords(userId, records => {
-        if (!records?.length) return;
-        const index = records.findIndex(record => record.channelId === channelId && record.messageId === messageId);
-        if (index === -1) return;
-
-        const current = records[index];
         let nextMedia = current.media;
-
         for (const item of media) {
             if (nextMedia.some(existing => sameMedia(existing, item))) continue;
             if (nextMedia === current.media) nextMedia = [...current.media];
@@ -232,85 +300,134 @@ export async function mergeSentTrailRecordMedia(
             nextRecord.guildNameSnapshot === current.guildNameSnapshot &&
             (nextRecord.recipientUserIds?.join(",") ?? "") === (current.recipientUserIds?.join(",") ?? "")
         ) {
+            remember(key, current);
             return;
         }
 
-        records[index] = nextRecord;
-        nextRecords = records;
-        return records;
+        return nextRecord;
     });
 
-    if (nextRecords) {
-        setCachedRecords(userId, nextRecords);
+    if (next && run === generation) {
+        remember(key, next);
         emit();
     }
 }
 
 export async function clearSentTrailRecords(userId: string | null) {
     if (!userId) return;
-    await DataStore.set(getStorageKey(userId), [], getStore());
-    setCachedRecords(userId, []);
+    await migrateRecords(userId);
+    const range = getRecordRange(userId);
+    await getStore()("readwrite", store => {
+        store.delete(range);
+        return DataStore.promisifyRequest(store.transaction);
+    });
+    knownKeys.get(userId)?.clear();
+    for (const key of recordCache.keys()) if (range.includes(key)) recordCache.delete(key);
     emit();
 }
 
-export async function clearSentTrailRecordsWhere(
-    userId: string | null,
-    predicate: (record: SentTrailRecord) => boolean,
-) {
+export async function clearSentTrailRecordsWhere(userId: string | null, predicate: (record: SentTrailRecord) => boolean) {
     if (!userId) return;
-    await migrateRecords(userId);
-    let nextRecords: SentTrailRecord[] | undefined;
+    const keys = await loadKeys(userId);
+    const removed = new Set<string>();
+    await getStore()("readwrite", store => new Promise<void>((resolve, reject) => {
+        const request = store.openCursor(getRecordRange(userId));
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) return;
+            const record = cursor.value as SentTrailRecord;
+            if (predicate(record)) {
+                cursor.delete();
+                keys.delete(cursor.key as string);
+                recordCache.delete(cursor.key as string);
+                removed.add(`${record.channelId}:${record.messageId}`);
+            }
+            cursor.continue();
+        };
+        DataStore.promisifyRequest(store.transaction).then(() => resolve(), reject);
+    }));
+    if (removed.size) emit(removed);
+}
 
-    await updateRecords(userId, existing => {
-        const records = existing ?? [];
-        const filtered = records.filter(record => !predicate(record));
-        if (filtered.length === records.length) {
-            if (getCachedRecords(userId).some(predicate)) nextRecords = records;
-            return;
-        }
-        nextRecords = filtered;
-        return filtered;
-    });
-
-    if (nextRecords) {
-        setCachedRecords(userId, nextRecords);
-        emit();
+export async function removeSentTrailRecords(userId: string | null, channelId: string, messageIds: Iterable<string>) {
+    if (!userId) return;
+    const ids = [...messageIds];
+    await Promise.all(ids.map(id => pendingWrites.get(getRecordKey(userId, channelId, id))?.catch(() => { })));
+    const keys = await loadKeys(userId);
+    const targets: string[] = [];
+    const removed = new Set<string>();
+    for (const messageId of ids) {
+        const key = getRecordKey(userId, channelId, messageId);
+        if (!keys.has(key)) continue;
+        targets.push(key);
+        removed.add(`${channelId}:${messageId}`);
     }
+    if (!targets.length) return;
+
+    await deleteKeys(targets);
+    for (const key of targets) {
+        keys.delete(key);
+        recordCache.delete(key);
+    }
+    emit(removed);
 }
 
 export function removeSentTrailRecord(userId: string | null, channelId: string, messageId: string) {
-    return clearSentTrailRecordsWhere(userId, record => record.channelId === channelId && record.messageId === messageId);
+    return removeSentTrailRecords(userId, channelId, [messageId]);
+}
+
+export function stopStore() {
+    generation++;
+    recordCache.clear();
+    pendingWrites.clear();
+    knownKeys.clear();
+    loadingKeys.clear();
+    migrations.clear();
 }
 
 export function useSentTrailRecords(userId: string | null) {
-    const [signal, notify] = React.useReducer((value: number) => value + 1, 0);
-    const [records, setRecords] = React.useState<SentTrailRecord[]>(() => getCachedRecords(userId));
-    const [pending, setPending] = React.useState(() => !!userId && !recordCache.has(userId));
-
-    React.useEffect(() => {
-        signals.add(notify);
-        return () => void signals.delete(notify);
-    }, []);
+    const [records, setRecords] = React.useState<SentTrailRecord[]>([]);
+    const [pending, setPending] = React.useState(() => !!userId);
 
     React.useEffect(() => {
         let alive = true;
-        setRecords(getCachedRecords(userId));
-        setPending(!!userId && !recordCache.has(userId));
+        let loading = false;
+        let dirty = false;
 
-        void getSentTrailRecords(userId).then(nextRecords => {
-            if (!alive) return;
-            setRecords(nextRecords);
-            setPending(false);
-        });
+        const load = () => {
+            if (loading) {
+                dirty = true;
+                return;
+            }
+            loading = true;
+            dirty = false;
+            getSentTrailRecords(userId).then(next => {
+                if (!alive) return;
+                setRecords(next);
+                setPending(false);
+            }, () => {
+                if (alive) setPending(false);
+            }).finally(() => {
+                loading = false;
+                if (alive && dirty) load();
+            });
+        };
+
+        const signal: Signal = removed => {
+            if (removed) setRecords(current => current.filter(record => !removed.has(`${record.channelId}:${record.messageId}`)));
+            else load();
+        };
+
+        setRecords([]);
+        setPending(!!userId);
+        signals.add(signal);
+        load();
 
         return () => {
             alive = false;
+            signals.delete(signal);
         };
     }, [userId]);
-
-    React.useEffect(() => {
-        if (signal && userId && recordCache.has(userId)) setRecords(getCachedRecords(userId));
-    }, [signal]);
 
     return [records, pending] as const;
 }

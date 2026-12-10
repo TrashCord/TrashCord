@@ -1,5 +1,5 @@
 /*
- * Vencord, a Discord client mod
+ * TrashCord, a Discord client mod
  * Copyright (c) 2026 Vendicated and contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -49,7 +49,7 @@ async function fixture(overrides = {}, web = false) {
     };
     f.monitor = load(monitorCode, {
         "@api/Notifications": { showNotification: notification => f.notifications.push(notification) },
-        "@illegalcordplugins/ghostClient/settings": { isGhostClientActive: () => f.ghost },
+        "../ghostClient/settings": { isGhostClientActive: () => f.ghost },
         "@utils/Logger": { Logger: class { info() { } warn() { } error() { } } },
         "@utils/native": { relaunch: () => f.restarts++ },
         "@webpack": { onceReady: Promise.resolve() },

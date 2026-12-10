@@ -57,14 +57,16 @@ function normalizeData(data?: Partial<PresenceLabData> | null): PresenceLabData 
     };
 }
 
+const EMPTY_DATA = normalizeData();
+
 function getCachedData(userId: string | null) {
-    if (!userId) return normalizeData();
-    return cache.get(userId) ?? normalizeData();
+    if (!userId) return EMPTY_DATA;
+    return cache.get(userId) ?? EMPTY_DATA;
 }
 
 function setCachedData(userId: string | null, data: PresenceLabData) {
     if (!userId) return;
-    cache.set(userId, normalizeData(data));
+    cache.set(userId, data);
 }
 
 export async function getPresenceLabData(userId: string | null) {
@@ -185,38 +187,27 @@ export async function updatePresenceLabConfig(userId: string | null, patch: Part
 }
 
 export function usePresenceLabData(userId: string | null) {
-    const [signal, setSignal] = React.useReducer(value => value + 1, 0);
-    const [data, setData] = React.useState<PresenceLabData>(() => getCachedData(userId));
-    const [pending, setPending] = React.useState(() => !!userId && !cache.has(userId));
-    const previousUserIdRef = React.useRef<string | null | undefined>(void 0);
+    const [, forceUpdate] = React.useReducer((value: number) => value + 1, 0);
 
     React.useEffect(() => {
-        signals.add(setSignal);
-        return () => void signals.delete(setSignal);
+        signals.add(forceUpdate);
+        return () => void signals.delete(forceUpdate);
     }, []);
 
     React.useEffect(() => {
+        if (!userId || cache.has(userId)) return;
         let isAlive = true;
-        const userChanged = previousUserIdRef.current !== userId;
-        previousUserIdRef.current = userId;
 
-        if (userChanged) {
-            setData(getCachedData(userId));
-            setPending(!!userId && !cache.has(userId));
-        }
-
-        void getPresenceLabData(userId).then(nextData => {
-            if (!isAlive) return;
-            setData(nextData);
-            setPending(false);
+        void getPresenceLabData(userId).then(() => {
+            if (isAlive) forceUpdate();
         });
 
         return () => {
             isAlive = false;
         };
-    }, [signal, userId]);
+    }, [userId]);
 
-    return [data, pending] as const;
+    return [getCachedData(userId), !!userId && !cache.has(userId)] as const;
 }
 
 export function getPresenceLabCurrentUserId() {

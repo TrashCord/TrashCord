@@ -1,4 +1,8 @@
-/* ==================== BASE STYLES ==================== */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 .vc-char-counter-enhanced {
     font-family: 'gg sans', 'Noto Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
     position: absolute;

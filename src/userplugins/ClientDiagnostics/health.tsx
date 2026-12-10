@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { Text } from "@components/Text";
+import { BaseText } from "@components/BaseText";
 import { Button } from "@components/Button";
 import { classNameFactory } from "@utils/css";
 import { copyWithToast } from "@utils/discord";
@@ -20,6 +20,7 @@ interface HealthSample {
     fps?: number;
     p95?: number;
     worst?: number;
+    frameSampleMs: number;
     stalls: number;
     longTasks: number;
     blocking: number;
@@ -43,6 +44,7 @@ let worstFrame = 0;
 let stalls = 0;
 let longTasks = 0;
 let blocking = 0;
+let detailedFrames = false;
 
 function clearWindow() {
     previousFrame = 0;
@@ -55,6 +57,7 @@ export function resetHealth() {
     samples.length = 0;
     observer?.takeRecords();
     clearWindow();
+    if (timer !== undefined && frame === undefined && !document.hidden) frame = requestFrame(recordFrame);
 }
 
 function recordFrame(time: number) {
@@ -66,8 +69,13 @@ function recordFrame(time: number) {
         frameBuckets[Math.min(1000, Math.round(duration))]++;
         if (duration > 50) stalls++;
     }
-    previousFrame = time;
-    frame = requestFrame(recordFrame);
+    if (detailedFrames || frameTime < 1000) {
+        previousFrame = time;
+        frame = requestFrame(recordFrame);
+    } else {
+        previousFrame = 0;
+        frame = undefined;
+    }
 }
 
 function visibilityChanged() {
@@ -98,6 +106,7 @@ function sampleHealth() {
         fps: frameTime ? frameCount * 1000 / frameTime : undefined,
         p95: frameCount ? p95 : undefined,
         worst: frameCount ? worstFrame : undefined,
+        frameSampleMs: frameTime,
         stalls, longTasks, blocking,
         causes: takeCauses(blocking)
     });
@@ -105,6 +114,7 @@ function sampleHealth() {
     const lastFrame = previousFrame;
     clearWindow();
     previousFrame = lastFrame;
+    if (frame === undefined) frame = requestFrame(recordFrame);
 }
 
 function recordLongTasks(entries: PerformanceEntry[]) {
@@ -173,14 +183,20 @@ interface HealthMetricProps {
 
 function HealthMetric({ label, value, detail }: HealthMetricProps) {
     return <div className={cl("metric")}>
-        <Text size="sm" color="text-muted">{label}</Text>
-        <Text size="xl" weight="semibold" tabularNumbers>{value}</Text>
-        <Text size="xs" color="text-muted">{detail}</Text>
+        <BaseText size="sm" color="text-muted">{label}</BaseText>
+        <BaseText size="xl" weight="semibold" tabularNumbers>{value}</BaseText>
+        <BaseText size="xs" color="text-muted">{detail}</BaseText>
     </div>;
 }
 
 export function ClientHealthPage() {
-    useFixedTimer({ interval: 1000 });
+    const initialTime = React.useMemo(Date.now, []);
+    useFixedTimer({ interval: 1000, initialTime });
+    React.useEffect(() => {
+        detailedFrames = true;
+        if (timer !== undefined && frame === undefined && !document.hidden) frame = requestFrame(recordFrame);
+        return () => { detailedFrames = false; };
+    }, []);
     const latest = samples.at(-1);
     const trend = memoryTrend();
     const memoryPending = latest && latest.heap === undefined ? "Unavailable" : "Collecting";
@@ -189,15 +205,15 @@ export function ClientHealthPage() {
     return <div className={cl("page")}>
         <div className={cl("toolbar")}>
             <div>
-                <Text tag="h2" size="xl" weight="semibold">Client health</Text>
-                <Text size="sm" color="text-muted">Memory trends and foreground responsiveness. Samples update every five seconds, with up to ten minutes of history.</Text>
+                <BaseText tag="h2" size="xl" weight="semibold">Client health</BaseText>
+                <BaseText size="sm" color="text-muted">Memory trends and foreground responsiveness. Samples update every five seconds, with up to ten minutes of history.</BaseText>
             </div>
             <div className={cl("actions")}>
                 <Button variant="secondary" onClick={() => copyWithToast(JSON.stringify({ status, trend, longTasksSupported: observer !== undefined, samples }, null, 2))}>Copy health report</Button>
                 <Button variant="secondary" onClick={resetHealth}>Reset health</Button>
             </div>
         </div>
-        <Text tag="h3" size="lg" weight="semibold">Memory and possible leaks</Text>
+        <BaseText tag="h3" size="lg" weight="semibold">Memory and possible leaks</BaseText>
         <div className={cl("metrics")}>
             <HealthMetric label="JavaScript heap" value={latest ? mb(latest.heap) : memoryPending} detail="Client renderer only, not total process RAM." />
             <HealthMetric label="Heap pressure" value={latest?.heap !== undefined && latest.limit ? `${(latest.heap / latest.limit * 100).toFixed(1)}%` : memoryPending} detail="Used heap relative to the JavaScript heap limit." />
@@ -205,20 +221,21 @@ export function ClientHealthPage() {
             <HealthMetric label="Growth rate" value={latest?.heap !== undefined && trend.perMinute !== undefined ? `${mb(trend.perMinute)}/min` : memoryPending} detail={trend.ready ? "Based on five consecutive sampled minutes." : "Early estimate. Leak checks require five consecutive sampled minutes."} />
         </div>
         <div className={cl("guide-section")}>
-            <Text size="md" weight="semibold">{status}</Text>
-            <Text size="sm" color="text-muted">A possible leak is flagged when five consecutive minute minima rise by more than both 16 MiB and 5%. Caches and normal activity can also cause growth. This estimate cannot measure leaked bytes or identify retained objects. Confirm with heap snapshots and repeat the same actions with suspected plugins disabled.</Text>
-            <Text size="sm" color="text-muted">Chromium heap readings can be coarse or shared with other contexts. A falling heap may reflect garbage collection, but does not prove that leaks are absent.</Text>
+            <BaseText size="md" weight="semibold">{status}</BaseText>
+            <BaseText size="sm" color="text-muted">A possible leak is flagged when five consecutive minute minima rise by more than both 16 MiB and 5%. Caches and normal activity can also cause growth. This estimate cannot measure leaked bytes or identify retained objects. Confirm with heap snapshots and repeat the same actions with suspected plugins disabled.</BaseText>
+            <BaseText size="sm" color="text-muted">Chromium heap readings can be coarse or shared with other contexts. A falling heap may reflect garbage collection, but does not prove that leaks are absent.</BaseText>
         </div>
-        <Text tag="h3" size="lg" weight="semibold">Client smoothness</Text>
+        <BaseText tag="h3" size="lg" weight="semibold">Client smoothness</BaseText>
         <div className={cl("metrics")}>
             <HealthMetric label="Frame cadence" value={latest?.fps === undefined ? "Collecting" : `${latest.fps.toFixed(1)} FPS`} detail="Animation callback cadence, not GPU presentation FPS." />
             <HealthMetric label="Frame time P95" value={ms(latest?.p95)} detail="95% of frame intervals are below this value. Capped at 1000 ms." />
             <HealthMetric label="Worst frame" value={ms(latest?.worst)} detail="Longest frame interval in the latest sample." />
-            <HealthMetric label="Stutters" value={String(latest?.stalls ?? 0)} detail="Frame intervals above 50 ms in the latest sample." />
+            <HealthMetric label="Stutters" value={String(latest?.stalls ?? 0)} detail="Frame intervals above 50 ms during frame sampling." />
             <HealthMetric label="Long tasks" value={observer ? String(latest?.longTasks ?? 0) : "Unavailable"} detail="Main thread tasks over 50 ms in the latest sample." />
             <HealthMetric label="Blocking time" value={observer ? ms(latest?.blocking) : "Unavailable"} detail="Sum of long task duration beyond 50 ms." />
         </div>
-        <Text size="sm" color="text-muted">Hidden windows are excluded. Refresh rate, power saving, Discord itself and this profiler affect these numbers.</Text>
+        <BaseText size="sm" color="text-muted">Frames are sampled for one second every five seconds while this page is closed and continuously while it is open. Memory and long task monitoring continue between frame samples.</BaseText>
+        <BaseText size="sm" color="text-muted">Hidden windows are excluded. Refresh rate, power saving, Discord itself and this profiler affect these numbers.</BaseText>
         <ClientCauses snapshot={latest?.causes} blocking={latest?.blocking ?? 0} supported={observer !== undefined} />
         <div className={cl("table")}>
             <table className={cl("health-history")}>

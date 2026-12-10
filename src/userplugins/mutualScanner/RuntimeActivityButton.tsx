@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import "./runtimeActivity.css";
-
 import { HeaderBarButton } from "@api/HeaderBar";
 import { BaseText } from "@components/BaseText";
 import { Button } from "@components/Button";
@@ -14,16 +12,12 @@ import { ClockIcon } from "@components/Icons";
 import { classNameFactory } from "@utils/css";
 import { Popout, React, SettingsRouter, useEffect, useRef, useState } from "@webpack/common";
 
-import { getKamidereRuntimeTasks, type KamidereRuntimeTask, subscribeKamidereRuntimeActivity } from "./runtimeActivity";
+import { getKamidereRuntimeTasks, subscribeKamidereRuntimeActivity } from "./runtimeActivity";
 
 const cl = classNameFactory("vc-kamidere-runtime-");
 const mountedButtons = new Set<symbol>();
 const buttonListeners = new Set<() => void>();
-const taskRoutes: Record<KamidereRuntimeTask["toolId"], string> = {
-    "send-trail-purge": "kamidere_send_trail_panel",
-    "mutual-scanner": "kamidere_mutual_scanner_panel",
-    "manual-cache-warmup": "kamidere_mutual_scanner_panel"
-};
+const TASK_ROUTE = "kamidere_mutual_scanner_panel";
 const taskStatus = {
     running: "Running",
     completed: "Completed",
@@ -56,7 +50,7 @@ function RuntimePanel({ closePopout }: { closePopout(): void; }) {
                     )}
                     <Button variant="secondary" size="small" onClick={() => {
                         closePopout();
-                        SettingsRouter.openUserSettings(taskRoutes[task.toolId]);
+                        SettingsRouter.openUserSettings(TASK_ROUTE);
                     }}>
                         Open tool
                     </Button>

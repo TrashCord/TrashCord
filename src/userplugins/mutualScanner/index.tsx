@@ -14,8 +14,9 @@ import { removeFromArray } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import { UserStore } from "@webpack/common";
 
-import RuntimeActivityButton from "../_kamidereCompat/RuntimeActivityButton";
+import RuntimeActivityButton from "./RuntimeActivityButton";
 import { resetMutualScannerRuntime } from "./runtime";
+import { clearMutualScannerMemoryCache } from "./store";
 import managedStyle from "./styles.css?managed";
 
 const MUTUAL_SCANNER_SETTINGS_KEY = "kamidere_mutual_scanner";
@@ -86,5 +87,6 @@ export default definePlugin({
         UserStore.removeChangeListener(onAccountChange);
         resetMutualScannerRuntime();
         unregisterMutualScannerSettingsTab();
+        clearMutualScannerMemoryCache();
     },
 });

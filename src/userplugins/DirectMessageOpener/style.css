@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 .vc-dm-opener-icon {
     color: var(--text-2, var(--interactive-hover, #dbdee1)) !important;
     transition: all 0.2s ease;

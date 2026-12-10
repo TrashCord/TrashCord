@@ -1,19 +1,27 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 :root {
     --vc-mutual-scanner-accent: #f4bd6a;
     --vc-mutual-scanner-border: var(--border-subtle);
     --vc-mutual-scanner-surface: var(--background-secondary);
     --vc-mutual-scanner-card: var(--background-tertiary);
-    --vc-mutual-scanner-width: min(1280px, calc(100vw - 220px));
 }
 
 .vc-mutual-scanner-shell {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 8px;
     box-sizing: border-box;
-    width: var(--vc-mutual-scanner-width);
+    width: 100%;
+    max-width: 100%;
     min-width: 0;
-    margin: 20px 0 0 calc((100% - var(--vc-mutual-scanner-width)) / 2);
+    margin: 0;
+    overflow-wrap: anywhere;
+    container-type: inline-size;
 }
 
 .vc-mutual-scanner-shell > * {
@@ -23,13 +31,13 @@
 .vc-mutual-scanner-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
+    gap: 10px;
 }
 
 .vc-mutual-scanner-column {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
     min-width: 0;
 }
 
@@ -47,7 +55,9 @@
 .vc-mutual-scanner-panel {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
+    min-width: 0;
+    padding: 10px;
     align-self: start;
 }
 
@@ -56,8 +66,8 @@
 .vc-mutual-scanner-diff {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px;
+    gap: 8px;
+    padding: 8px 10px;
 }
 
 .vc-mutual-scanner-match-card,
@@ -73,20 +83,21 @@
 .vc-mutual-scanner-run-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 12px;
+    gap: 6px;
+    padding: 8px 10px;
 }
 
 .vc-mutual-scanner-match-card-compact {
-    padding: 8px 10px;
-    gap: 6px;
+    padding: 6px 8px;
+    gap: 4px;
 }
 
 .vc-mutual-scanner-row {
     display: flex;
     align-items: flex-start;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px;
     min-width: 0;
 }
 
@@ -99,7 +110,7 @@
 }
 
 .vc-mutual-scanner-grow {
-    flex: 1 1 0;
+    flex: 1 1 140px;
     min-width: 0;
 }
 
@@ -110,8 +121,22 @@
     gap: 6px;
 }
 
-.vc-mutual-scanner-hero {
-    margin-top: 1rem;
+.vc-mutual-scanner-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 10px;
+    border: 1px solid var(--vc-mutual-scanner-border);
+    border-radius: 8px;
+    background: var(--vc-mutual-scanner-surface);
+}
+
+.vc-mutual-scanner-brand {
+    flex: 0 0 32px;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
 }
 
 .vc-mutual-scanner-actions {
@@ -119,13 +144,12 @@
 }
 
 .vc-mutual-scanner-badge,
-.vc-mutual-scanner-pill,
-.vc-mutual-scanner-hero-tag {
+.vc-mutual-scanner-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 24px;
-    padding: 0 9px;
+    min-height: 22px;
+    padding: 0 7px;
     border: 1px solid var(--vc-mutual-scanner-border);
     border-radius: 6px;
     background: rgb(255 255 255 / 5%);
@@ -133,21 +157,6 @@
     font-size: 0.76rem;
     font-weight: 600;
     white-space: nowrap;
-}
-
-.vc-mutual-scanner-hero-tag {
-    border-color: rgb(255 255 255 / 14%);
-    background: rgb(255 255 255 / 7%);
-}
-
-.vc-mutual-scanner-hero-tag-label {
-    color: var(--text-muted);
-    font-size: 0.7rem;
-    text-transform: uppercase;
-}
-
-.vc-mutual-scanner-hero-tag-value {
-    font-weight: 700;
 }
 
 .vc-mutual-scanner-quiet {
@@ -213,8 +222,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 40px;
-    padding: 0 12px;
+    min-height: 34px;
+    padding: 0 10px;
     border: 1px solid var(--vc-mutual-scanner-border);
     border-radius: 8px;
     background: var(--background-primary);
@@ -236,13 +245,14 @@
 }
 
 .vc-mutual-scanner-search-input {
-    min-height: 38px;
+    min-height: 32px;
     padding: 0;
 }
 
 .vc-mutual-scanner-input {
-    min-height: 38px;
-    padding: 0 12px;
+    box-sizing: border-box;
+    min-height: 32px;
+    padding: 0 10px;
     border: 1px solid var(--vc-mutual-scanner-border);
     border-radius: 8px;
     background: var(--background-primary);
@@ -259,26 +269,27 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+    min-width: 0;
 }
 
 .vc-mutual-scanner-config-grid {
     display: grid;
-    gap: 12px;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
 }
 
 .vc-mutual-scanner-toggle-grid {
     display: grid;
-    gap: 8px;
+    gap: 6px;
 }
 
 .vc-mutual-scanner-toggle-row {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 14px;
+    gap: 10px;
+    padding: 8px 10px;
 }
 
 .vc-mutual-scanner-primary {
@@ -286,14 +297,14 @@
 }
 
 .vc-mutual-scanner-notice {
-    margin-top: 4px;
+    margin-top: 0;
 }
 
 .vc-mutual-scanner-scan-status {
     display: flex;
     align-items: flex-start;
-    gap: 12px;
-    padding: 12px 14px;
+    gap: 10px;
+    padding: 8px 10px;
 }
 
 .vc-mutual-scanner-scan-status.vc-mutual-scanner-running {
@@ -313,8 +324,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 42px;
-    height: 42px;
+    flex: 0 0 34px;
+    height: 34px;
     border-radius: 8px;
     background: rgb(255 255 255 / 5%);
     font-size: 0.74rem;
@@ -325,13 +336,13 @@
     display: flex;
     flex: 1 1 0;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
 }
 
 .vc-mutual-scanner-track {
     overflow: hidden;
-    height: 8px;
+    height: 6px;
     border-radius: 999px;
     background: rgb(255 255 255 / 6%);
 }
@@ -345,7 +356,7 @@
 .vc-mutual-scanner-list {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
 }
 
 .vc-mutual-scanner-scroll {
@@ -357,41 +368,41 @@
 }
 
 .vc-mutual-scanner-guild-list {
-    max-height: 420px;
+    max-height: 240px;
 }
 
 .vc-mutual-scanner-history-list {
-    max-height: 520px;
+    max-height: 320px;
 }
 
 .vc-mutual-scanner-cache-list {
-    max-height: 360px;
+    max-height: 200px;
 }
 
 .vc-mutual-scanner-guild-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 12px;
+    gap: 10px;
+    padding: 6px 10px;
     content-visibility: auto;
-    contain-intrinsic-size: auto 64px;
+    contain-intrinsic-size: auto 46px;
 }
 
 .vc-mutual-scanner-guild-title {
     display: flex;
     flex: 1 1 0;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
 }
 
 .vc-mutual-scanner-icon,
 .vc-mutual-scanner-avatar {
-    flex: 0 0 40px;
-    width: 40px;
-    height: 40px;
-    border-radius: 10px;
+    flex: 0 0 32px;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
     object-fit: cover;
 }
 
@@ -413,7 +424,7 @@
 
 .vc-mutual-scanner-match-profile {
     display: flex;
-    flex: 1 1 0;
+    flex: 1 1 140px;
     align-items: center;
     gap: 10px;
     min-width: 0;
@@ -435,8 +446,8 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    padding: 16px;
+    gap: 6px;
+    padding: 10px;
     text-align: center;
 }
 
@@ -451,20 +462,14 @@
     color: var(--vc-mutual-scanner-accent);
 }
 
-@media (width >= 1080px) {
+@container (width >= 680px) {
     .vc-mutual-scanner-layout {
-        grid-template-columns: minmax(0, 1.7fr) minmax(340px, 1fr);
+        grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
         align-items: start;
     }
 }
 
-@media (width <= 760px) {
-    .vc-mutual-scanner-shell {
-        width: 100%;
-        margin: 20px 0 0;
-    }
-
-    .vc-mutual-scanner-row,
+@container (width <= 520px) {
     .vc-mutual-scanner-toggle-row,
     .vc-mutual-scanner-scan-status {
         flex-direction: column;
@@ -474,4 +479,29 @@
     .vc-mutual-scanner-toolbar {
         grid-template-columns: minmax(0, 1fr);
     }
+}
+
+.vc-kamidere-runtime-panel {
+    display: grid;
+    width: min(320px, 90vw);
+    max-height: 70vh;
+    overflow: auto;
+    gap: 12px;
+    padding: 12px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--background-floating);
+    box-shadow: var(--shadow-high);
+}
+
+.vc-kamidere-runtime-task {
+    display: grid;
+    gap: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.vc-kamidere-runtime-progress {
+    width: 100%;
+    accent-color: var(--brand-500);
 }

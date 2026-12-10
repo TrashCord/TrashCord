@@ -1,11 +1,7 @@
 /*
- * Clipify - native-feeling styles for the choice + trim modals.
- * Everything keys off Discord theme variables so it adapts to light/dark and
- * custom themes automatically.
- *
- * NOTE: classNameFactory prefixes EVERY class (including modifier keys), so a
- * `cl("x", { "x-active": true })` yields `vc-clipify-x vc-clipify-x-active`.
- * Modifier selectors below are therefore standalone (e.g. `.vc-clipify-x-active`).
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 /* ----------------------------- Choice modal ----------------------------- */

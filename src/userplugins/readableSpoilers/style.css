@@ -1,4 +1,8 @@
-/* MallCord ReadableSpoilers - outline unrevealed spoilers */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 [class*="spoilerContent"]:not([class*="spoilerContentHidden"]),
 span[class*="spoilerText"]:not([class*="hidden"]) {
     /* revealed: leave untouched */

@@ -1,7 +1,8 @@
-/* html-viewer - Discord's theme tokens churn between versions, so every color
-   is a fallback chain: old name -> a token confirmed present on current builds
-   -> a dark hardcode. Theme-aware where tokens exist; never falls back to light.
-   Locals are declared on both the card and the (portaled) modal root. */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
 .vc-hv-card,
 .vc-hv-modal {

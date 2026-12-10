@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 // npm test (needs node 22.18+ for the .ts imports)
 import assert from "node:assert/strict";
 import { test } from "node:test";

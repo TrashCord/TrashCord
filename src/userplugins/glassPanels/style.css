@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 [--sidebar], [--membersWrap], [--members] {
     background-color: rgba(25, 0, 51, 0.45) !important;
     backdrop-filter: blur(10px) saturate(1.3);

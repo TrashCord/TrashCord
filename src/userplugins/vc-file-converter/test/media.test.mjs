@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 // npm test. bundles utils/media.ts with esbuild since it imports other ts files
 import assert from "node:assert/strict";
 import { test } from "node:test";

@@ -1,4 +1,8 @@
-/* ── Fake User Switcher: ported profile-cosmetic manual fields ── */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
 /* Compact icon buttons for Save Me / Export / Import in the Saved Identities header. */
 .fus-io-btn {

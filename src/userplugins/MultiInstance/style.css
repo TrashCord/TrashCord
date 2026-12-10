@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 .vc-multi-instance-body {
     --mi-accent: var(--interactive-normal, #b5bac1);
     --mi-base: var(--background-base-lowest, var(--background-primary, #111214));
@@ -179,7 +185,6 @@
     box-shadow:
         0 4px 14px color-mix(in srgb, var(--black-500, #000) 15%, transparent),
         inset 0 1px 0 color-mix(in srgb, var(--mi-text) 9%, transparent);
-    transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
 }
 
 .vc-multi-instance-mode-card::after {
@@ -301,7 +306,6 @@
         0 4px 14px color-mix(in srgb, var(--black-500, #000) 14%, transparent),
         inset 0 1px 0 color-mix(in srgb, var(--mi-text) 8%, transparent);
     cursor: context-menu;
-    transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
 }
 
 .vc-multi-instance-row:hover {

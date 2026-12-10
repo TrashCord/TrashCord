@@ -4,22 +4,18 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import "./styles.css";
-
 import { Button, TextButton } from "@components/Button";
 import { Card } from "@components/Card";
 import { Heading } from "@components/Heading";
 import { ClockIcon, CogWheel, ComponentsIcon, LogIcon, MagnifyingGlassIcon, Microphone } from "@components/Icons";
-import { Notice } from "@components/Notice";
 import { Paragraph } from "@components/Paragraph";
 import { SettingsTab, wrapTab } from "@components/settings";
-import { SpecialCard } from "@components/settings/SpecialCard";
 import { Switch } from "@components/Switch";
 import { classNameFactory } from "@utils/css";
 import { Margins } from "@utils/margins";
 import { Alerts, React, Select, showToast, UserStore, UserUtils } from "@webpack/common";
 
-import { BRAND_ICON_DATA_URL, BRAND_NAME } from "../_kamidereCompat/branding";
+import { BRAND_ICON_DATA_URL, BRAND_NAME } from "./branding";
 import {
     addPresenceLabOperator,
     addPresenceLabSession,
@@ -50,26 +46,6 @@ import {
 } from "./utils";
 
 const cl = classNameFactory("vc-presence-lab-");
-
-const HERO_BACKGROUND = `data:image/svg+xml;utf8,${encodeURIComponent(
-    [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620">',
-        "<defs>",
-        '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">',
-        '<stop stop-color="#10131b"/>',
-        '<stop offset="0.42" stop-color="#182331"/>',
-        '<stop offset="1" stop-color="#2d2b24"/>',
-        "</linearGradient>",
-        "</defs>",
-        '<rect width="1200" height="620" fill="url(#g)"/>',
-        '<circle cx="915" cy="150" r="160" fill="#F1B766" opacity=".10"/>',
-        '<circle cx="250" cy="470" r="210" fill="#78A9D4" opacity=".10"/>',
-        '<path d="M0 460C114 389 265 355 420 382s278 60 452 20 250-31 328 38V620H0Z" fill="#0B0F14" opacity=".75"/>',
-        '<path d="M140 70 712 612" stroke="#FBE0B5" stroke-opacity=".06" stroke-width="30"/>',
-        '<path d="M500 -40 1080 540" stroke="#8DB7D8" stroke-opacity=".06" stroke-width="16"/>',
-        "</svg>",
-    ].join(""),
-)}`;
 
 type Option<T extends string> = {
     label: string;
@@ -533,27 +509,21 @@ function PresenceLabTab() {
     return (
         <SettingsTab>
             <div className={cl("shell")}>
-            <SpecialCard
-                title="Presence Lab"
-                subtitle="Local operator sandbox"
-                description={`Build a self-contained dashboard for your own test accounts, targets, and simulated voice activity. ${BRAND_NAME} keeps this lab local to the device and does not ship any token-based automation or external collection here.`}
-                cardImage={BRAND_ICON_DATA_URL}
-                backgroundImage={HERO_BACKGROUND}
-                backgroundColor="#1b2129"
-            >
+            <div className={cl("header")}>
+                <img className={cl("brand")} src={BRAND_ICON_DATA_URL} alt="" decoding="async" />
+                <div className={cl("header-copy")}>
+                    <Heading tag="h3" className={Margins.reset}>Presence Lab</Heading>
+                    <Paragraph className={cl("section-copy")}>{`Local-only sandbox for your own test accounts and manually logged sessions. ${BRAND_NAME} sends no tokens or data anywhere.`}</Paragraph>
+                </div>
                 <div className={cl("hero-tags")}>
                     <span className={cl("hero-tag")}>{data.operators.length} operators</span>
                     <span className={cl("hero-tag")}>{data.targets.length} targets</span>
                     <span className={cl("hero-tag")}>{overview.sessionCount} sessions</span>
                     <span className={cl("hero-tag")}>{formatDurationMinutes(overview.weeklyMinutes)} this week</span>
                 </div>
-            </SpecialCard>
+            </div>
 
-            <Notice.Info className={Margins.top20} style={{ width: "100%" }}>
-                Presence Lab is intentionally local-only. Use it for self-owned test accounts, manual notes, and simulated sessions. If you later add private adapters, keep any secrets in local git-ignored files. This page does not send tokens or session data to external services.
-            </Notice.Info>
-
-            <Card className={cl("cadence-strip")} defaultPadding>
+            <Card className={cl("cadence-strip")}>
                 <div className={cl("cadence-strip-top")}>
                     <div className={cl("cadence-icons")}>
                         <span className={cl("cadence-icon-shell")}><ClockIcon width={16} height={16} /></span>
@@ -615,7 +585,7 @@ function PresenceLabTab() {
                         <PairList pairs={overview.pairStats} />
                     </div>
 
-                    <Card className={cl("panel-card", "history-card")} defaultPadding>
+                    <Card className={cl("panel-card", "history-card")}>
                         <div className={cl("section-head")}>
                             <div>
                                 <Heading className={cl("panel-title")} tag="h4">Activity History</Heading>
@@ -697,7 +667,7 @@ function PresenceLabTab() {
                 </div>
 
                 <div className={cl("dashboard-side")}>
-                <Card className={cl("runtime-card")} defaultPadding>
+                <Card className={cl("runtime-card")}>
                     <div className={cl("section-head")}>
                         <div>
                             <Heading tag="h4" className={Margins.reset}>Runtime Profile</Heading>
@@ -752,7 +722,7 @@ function PresenceLabTab() {
                 </Card>
 
             <div className={cl("roster-grid")}>
-                <Card className={cl("panel-card")} defaultPadding>
+                <Card className={cl("panel-card")}>
                     <div className={cl("section-head")}>
                         <div>
                             <Heading className={cl("panel-title")} tag="h4">Operators</Heading>
@@ -807,7 +777,7 @@ function PresenceLabTab() {
                     </div>
                 </Card>
 
-                <Card className={cl("panel-card")} defaultPadding>
+                <Card className={cl("panel-card")}>
                     <div className={cl("section-head")}>
                         <div>
                             <Heading className={cl("panel-title")} tag="h4">Targets</Heading>
@@ -866,7 +836,7 @@ function PresenceLabTab() {
                 </Card>
             </div>
 
-            <Card className={cl("panel-card", "session-card")} defaultPadding>
+            <Card className={cl("panel-card", "session-card")}>
                 <div className={cl("section-head")}>
                     <div>
                         <Heading className={cl("panel-title")} tag="h4">Session Logger</Heading>

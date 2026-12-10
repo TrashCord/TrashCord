@@ -1,9 +1,8 @@
-/* ============================================================
-   ServerLabels - label styles
-   Font size, weight, and max-width come from CSS variables
-   set by the plugin's start() method, so they update without
-   needing a rebuild when changed in settings.
-   ============================================================ */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
 .vc-serverlabels-name {
     font-size: var(--serverlabels-font-size, 14px);

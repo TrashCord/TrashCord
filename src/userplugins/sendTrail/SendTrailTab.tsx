@@ -20,8 +20,7 @@ import { sleep } from "@utils/misc";
 import type { Channel, RenderModalProps, ToastVariant, User } from "@vencord/discord-types";
 import { Alerts, ChannelStore, IconUtils, MessageActions, Modal, NavigationRouter, openModal, React, Select, showToast as showDiscordToast, TextInput, UserStore, UserUtils, useStateFromStores } from "@webpack/common";
 
-import { BRAND_ICON_DATA_URL, BRAND_NAME } from "../_kamidereCompat/branding";
-import { getKamidereRuntimeTask, removeKamidereRuntimeTask, SEND_TRAIL_PURGE_TASK_ID, subscribeKamidereRuntimeActivity, upsertKamidereRuntimeTask } from "../_kamidereCompat/runtimeActivity";
+import { endPurge, getPurgeStartedAt, startPurge, subscribePurge } from "./purge";
 import { parseIdList, SendTrailPurgeTarget, settings } from "./settings";
 import { clearSentTrailRecords, removeSentTrailRecord, useSentTrailRecords } from "./store";
 import type { SentTrailMediaItem, SentTrailRecord } from "./types";
@@ -625,9 +624,7 @@ function SendTrailAccount({ userId }: { userId: string | null; }) {
     const mounted = React.useRef(true);
     const deferredQuery = React.useDeferredValue(query);
 
-    const busy = React.useSyncExternalStore(subscribeKamidereRuntimeActivity, () =>
-        getKamidereRuntimeTask(SEND_TRAIL_PURGE_TASK_ID)?.status === "running",
-    );
+    const busy = React.useSyncExternalStore(subscribePurge, () => getPurgeStartedAt() !== null);
 
     React.useEffect(() => {
         mounted.current = true;
@@ -726,7 +723,7 @@ function SendTrailAccount({ userId }: { userId: string | null; }) {
 
     const runPurge = async (targets: SentTrailRecord[]) => {
         if (!userId || UserStore.getCurrentUser()?.id !== userId || !targets.length) return;
-        if (getKamidereRuntimeTask(SEND_TRAIL_PURGE_TASK_ID)?.status === "running") return;
+        if (getPurgeStartedAt() !== null) return;
 
         const eligible = targets.filter(record => !checkProtected(record));
         const skipped = targets.length - eligible.length;
@@ -743,24 +740,14 @@ function SendTrailAccount({ userId }: { userId: string | null; }) {
         let failed = 0;
 
         const isCurrent = () =>
-            getKamidereRuntimeTask(SEND_TRAIL_PURGE_TASK_ID)?.startedAt === startedAt
+            getPurgeStartedAt() === startedAt
             && UserStore.getCurrentUser()?.id === userId;
 
         const report = (processed: number, currentLabel?: string) => {
-            upsertKamidereRuntimeTask({
-                id: SEND_TRAIL_PURGE_TASK_ID,
-                toolId: "send-trail-purge",
-                name: "Send Trail Purge",
-                status: "running",
-                subtitle: currentLabel ? `Deleting ${currentLabel}` : "Purging queued messages",
-                detail: `${processed}/${total}`,
-                progressCurrent: processed,
-                progressTotal: total,
-                startedAt,
-            });
             if (mounted.current) setStatus({ phase: "running", total, processed, deleted, failed, skipped, currentLabel });
         };
 
+        startPurge(startedAt);
         report(0);
 
         for (let index = 0; index < total; index++) {
@@ -793,7 +780,7 @@ function SendTrailAccount({ userId }: { userId: string | null; }) {
         if (mounted.current) setDeletingId(null);
 
         const cancelled = !isCurrent();
-        removeKamidereRuntimeTask(SEND_TRAIL_PURGE_TASK_ID, startedAt);
+        endPurge(startedAt);
 
         if (cancelled) {
             if (mounted.current) setStatus(EMPTY_STATUS);
@@ -848,8 +835,7 @@ function SendTrailAccount({ userId }: { userId: string | null; }) {
             <SpecialCard
                 title="Send Trail"
                 subtitle="Selective outbound purge"
-                description={`Track what you send from ${BRAND_NAME}, choose exactly which messages should go, and purge them one by one without losing control of DMs or protected conversations.`}
-                cardImage={BRAND_ICON_DATA_URL}
+                description={`Track what you send from TrashCord, choose exactly which messages should go, and purge them one by one without losing control of DMs or protected conversations.`}
                 backgroundImage={HERO_BACKGROUND}
                 backgroundColor="#27221d"
             >

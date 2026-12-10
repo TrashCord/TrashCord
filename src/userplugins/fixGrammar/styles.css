@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 .vc-fix-grammar-chat-button {
     color: var(--interactive-normal);
     transition: color 0.2s, opacity 0.2s;

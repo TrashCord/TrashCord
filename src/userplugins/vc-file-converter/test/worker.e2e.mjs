@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 // runs every preset with the real ffmpeg-core in headless chromium
 // npm run test:e2e  (set CHROMIUM_PATH if playwright can't find chromium)
 import { build } from "esbuild";

@@ -9,8 +9,9 @@ import { GuildStore, React } from "@webpack/common";
 import {
     removeKamidereRuntimeTask,
     upsertKamidereRuntimeTask,
-} from "../_kamidereCompat/runtimeActivity";
+} from "./runtimeActivity";
 import {
+    clearHydrationMemoryCache,
     createGuildHydrationController,
     type GuildHydrationSnapshot,
     hydrateGuildMemberCache,
@@ -199,6 +200,7 @@ export function resetMutualScannerRuntime() {
     warmupController = null;
     removeKamidereRuntimeTask(SCAN_TASK_ID);
     removeKamidereRuntimeTask(WARMUP_TASK_ID);
+    clearHydrationMemoryCache();
     state = defaultState();
     listeners.forEach(listener => listener());
 }

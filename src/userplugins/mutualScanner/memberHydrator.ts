@@ -154,6 +154,10 @@ export function createGuildHydrationController(): MutualScannerController {
     return controller;
 }
 
+export function clearHydrationMemoryCache() {
+    snapshotCache.clear();
+}
+
 export async function getHydratedGuildMemberIds(ownerId: string | null, guildId: string) {
     const liveIds = getLiveIds(guildId);
     const snapshot = await loadSnapshot(ownerId, guildId);

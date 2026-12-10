@@ -10,7 +10,6 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { Flex } from "@components/Flex";
 import { Paragraph } from "@components/Paragraph";
 import { IS_LINUX, IS_WINDOWS } from "@utils/constants";
-import { Logger } from "@utils/Logger";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import { chooseFile } from "@utils/web";
 import { useEffect, useState } from "@webpack/common";
@@ -18,7 +17,6 @@ import { useEffect, useState } from "@webpack/common";
 import type { IconMode, IconResult } from "./native";
 
 const Native = VencordNative.pluginHelpers.ClientIcon as PluginNative<typeof import("./native")>;
-const logger = new Logger("ClientIcon");
 const KEYS: Array<"mode"> = ["mode"];
 const supported = IS_WINDOWS || IS_LINUX;
 let started = false;
@@ -36,13 +34,9 @@ const settings = definePluginSettings({
 async function applyIcon(mode: IconMode, data?: string): Promise<IconResult> {
     try {
         const result = await Native.configure(mode, settings.plain.shortcuts, data);
-        if (result.success) {
-            settings.store.mode = mode;
-            if (result.failed) logger.warn("Some shortcuts could not be updated or restored.");
-        } else logger.warn(result.error);
+        if (result.success) settings.store.mode = mode;
         return result;
     } catch {
-        logger.error("Could not reach the native icon service.");
         return { success: false, error: "The icon service is unavailable. Restart the client and try again." };
     }
 }
@@ -126,7 +120,7 @@ function IconSettings() {
 export default definePlugin({
     name: "ClientIcon",
     description: "Changes the client icon, including its Windows taskbar icon and Linux launcher icon.",
-    authors: [{ name: "irritably", id: 928787166916640838n }],
+    authors: [{ name: "irritably", id: 928787166916640838n }, { name: "zfrancesck1", id: 456195985404592149n }],
     tags: ["Appearance", "Customisation", "Utility"],
     enabledByDefault: false,
     settings,
@@ -140,11 +134,7 @@ export default definePlugin({
         started = false;
         if (!supported) return;
         try {
-            const result = await Native.configure("original", false);
-            if (!result.success) logger.warn(result.error);
-            else if (result.failed) logger.warn("Some shortcut icons could not be restored. Enable ClientIcon and try Restore original.");
-        } catch {
-            logger.error("Could not restore the original client icon.");
-        }
+            await Native.configure("original", false);
+        } catch { }
     }
 });

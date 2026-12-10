@@ -135,6 +135,10 @@ export function clearMutualScannerRuns(userId: string | null) {
     return update(userId, current => ({ ...current, runs: [] }));
 }
 
+export function clearMutualScannerMemoryCache() {
+    cache.clear();
+}
+
 export function useMutualScannerData(userId: string | null) {
     const data = React.useSyncExternalStore(subscribe, () => (userId && cache.get(userId)) || EMPTY_DATA);
 

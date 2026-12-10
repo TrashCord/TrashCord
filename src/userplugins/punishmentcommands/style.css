@@ -1,4 +1,8 @@
-/* stylelint-disable selector-id-pattern */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 /* stylelint-disable declaration-block-no-redundant-longhand-properties */
 #user-context-vc-staff--mute-1h {
     color: var(--status-danger);

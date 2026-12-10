@@ -5,8 +5,7 @@
  */
 
 import { showNotification } from "@api/Notifications";
-// import { isGhostClientActive } from "../ghostClient/settings";
-const isGhostClientActive = () => false;
+import { isGhostClientActive } from "../ghostClient/settings";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import type { PluginNative } from "@utils/types";

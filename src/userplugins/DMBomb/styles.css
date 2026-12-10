@@ -1,3 +1,9 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 .dmb-modal { overflow: hidden; color: #fff; }
 .dmb-header { display: flex; align-items: center; border-bottom: 1px solid var(--background-modifier-accent); }
 .dmb-badge { background: #ed4245; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-right: 8px; text-transform: uppercase; animation: dmb-pulse 1.5s infinite; }

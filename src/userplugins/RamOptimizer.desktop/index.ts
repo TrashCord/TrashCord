@@ -5,104 +5,84 @@
  */
 
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
-import { definePluginSettings, migratePluginSetting } from "@api/Settings";
-import { Logger } from "@utils/Logger";
+import { definePluginSettings, migratePluginSetting, PlainSettings, Settings } from "@api/Settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
-import { ApplicationStreamingStore, RTCConnectionStore } from "@webpack/common";
+import { findStoreLazy } from "@webpack";
+import * as Common from "@webpack/common";
 
 import { getMemoryRecommendations } from "../ClientDiagnostics";
-import type { ImageAnimationPolicy, MemorySnapshot, OptimizationResult } from "./native";
+import type { MemorySnapshot, OptimizationResult } from "./native";
 
 const Native = VencordNative.pluginHelpers.RamOptimizer as PluginNative<typeof import("./native")>;
-const CLEANUP_COOLDOWN_MS = 5 * 60_000;
-const logger = new Logger("RamOptimizer");
 
-let cleanupTimer: number | undefined;
-let lastCleanupAt = 0;
+interface ActivityStore {
+    addChangeListener?(callback: () => void): void;
+    removeChangeListener?(callback: () => void): void;
+}
+
+const rtcStore = (Common as any).RTCConnectionStore as (ActivityStore & { getState?(): string; }) | undefined;
+const callStore = findStoreLazy("IncomingCallStore") as ActivityStore & { hasIncomingCalls?(): boolean; };
+const streamStore = (Common as any).ApplicationStreamingStore as (ActivityStore & { getAllActiveStreams?(): unknown[]; }) | undefined;
+
+const stores: ActivityStore[] = [rtcStore, callStore, streamStore].filter((s): s is ActivityStore => s != null);
+const ignore = () => { };
+
 let started = false;
+let busy = false;
 
 migratePluginSetting("RamOptimizer", "minimumTotalMemoryMb", "minimumMemoryMb");
-
-function clearCleanupTimer() {
-    if (cleanupTimer === undefined) return;
-
-    window.clearTimeout(cleanupTimer);
-    cleanupTimer = undefined;
+migratePluginSetting("RamOptimizer", "imageAnimationPolicy", "limitAnimatedImages");
+const previousImagePolicy: unknown = PlainSettings.plugins.RamOptimizer?.imageAnimationPolicy;
+if (typeof previousImagePolicy === "boolean") {
+    Settings.plugins.RamOptimizer.imageAnimationPolicy = previousImagePolicy ? "animateOnce" : "animate";
 }
 
 function hasRealtimeActivity() {
-    return settings.store.pauseDuringCalls && (
-        RTCConnectionStore.isConnected() ||
-        ApplicationStreamingStore.getCurrentUserActiveStream() !== null
-    );
-}
-
-function scheduleCleanup(delayMs: number) {
-    clearCleanupTimer();
-    if (!started || !document.hidden) return;
-
-    cleanupTimer = window.setTimeout(runAutomaticCleanup, Math.max(delayMs, lastCleanupAt + CLEANUP_COOLDOWN_MS - Date.now()));
-}
-
-function scheduleInitialCleanup() {
-    scheduleCleanup(settings.store.backgroundDelaySeconds * 1000);
-}
-
-function scheduleNextCleanup() {
-    scheduleCleanup(settings.store.repeatCleanupMinutes * 60_000);
-}
-
-async function runAutomaticCleanup() {
-    cleanupTimer = undefined;
-    if (!started || !document.hidden) return;
-
-    if (Date.now() < lastCleanupAt + CLEANUP_COOLDOWN_MS) {
-        scheduleCleanup(0);
-        return;
-    }
-
     try {
-        if (!hasRealtimeActivity()) {
-            const result = await Native.optimize(
-                settings.store.minimumTotalMemoryMb,
-                settings.store.minimumSystemFreePercent,
-                false,
-                settings.store.aggressiveCleanup
-            );
-            if (result.status === "optimized") lastCleanupAt = Date.now();
-            else if (result.status === "error") logger.warn(result.error);
-        }
-    } catch (error) {
-        logger.error("Automatic memory cleanup failed.", error);
-    } finally {
-        if (started && document.hidden && cleanupTimer === undefined) scheduleNextCleanup();
+        const state = rtcStore?.getState?.();
+        if (state !== undefined && state !== "DISCONNECTED") return true;
+        if (callStore?.hasIncomingCalls?.()) return true;
+        const streams = streamStore?.getAllActiveStreams?.();
+        return streams !== undefined && streams.length !== 0;
+    } catch {
+        return false;
     }
 }
 
-function handleVisibilityChange() {
-    if (document.hidden) scheduleInitialCleanup();
-    else clearCleanupTimer();
+function syncActivity() {
+    const next = hasRealtimeActivity();
+    if (next === busy) return;
+
+    busy = next;
+    Native.setBusy(next).catch(ignore);
 }
 
 function applySettings() {
     if (!started) return;
 
-    const imagePolicy: ImageAnimationPolicy = settings.store.limitAnimatedImages ? "animateOnce" : "animate";
-    void Native.configure(imagePolicy, settings.store.disableSpellChecker);
-    handleVisibilityChange();
+    const s = settings.store;
+    Native.configure(
+        s.imageAnimationPolicy ?? "animateOnce",
+        s.disableSpellChecker,
+        s.backgroundDelaySeconds,
+        s.repeatCleanupMinutes,
+        s.minimumTotalMemoryMb,
+        s.minimumSystemFreePercent,
+        busy
+    ).catch(ignore);
 }
 
 function formatSnapshot(snapshot: MemorySnapshot) {
     const processes = snapshot.processes
         .slice(0, 8)
-        .map(process => `• ${process.name} (${process.type}): ${process.memoryMb} MB`)
+        .map(p => `• ${p.name} (${p.type}): ${p.memoryMb} MB`)
         .join("\n");
 
     const recommendations = getMemoryRecommendations(3);
     const pluginSignals = recommendations.length === 0
         ? "**Plugin signals:** Client Diagnostics has not observed meaningful heap growth yet."
         : `**Plugin signals:**\n${recommendations.map(plugin =>
-            `• ${plugin.name}: ${(plugin.heapGrowthBytes / 1024 / 1024).toFixed(1)} MB observed heap growth`
+            `• ${plugin.name}: ${(plugin.heapGrowthBytes / 1048576).toFixed(1)} MB observed heap growth`
         ).join("\n")}`;
 
     return [
@@ -121,6 +101,8 @@ function formatResult(result: OptimizationResult) {
             return `No cleanup was needed.\n${formatSnapshot(result.snapshot)}`;
         case "debuggerBusy":
             return `Memory cleanup was skipped because DevTools or another debugger is active.\n${formatSnapshot(result.snapshot)}`;
+        case "audioActive":
+            return `Memory cleanup was skipped because Discord is playing audio.\n${formatSnapshot(result.snapshot)}`;
         case "error":
             return result.error;
     }
@@ -129,45 +111,45 @@ function formatResult(result: OptimizationResult) {
 const settings = definePluginSettings({
     backgroundDelaySeconds: {
         type: OptionType.SLIDER,
-        description: "Wait before releasing unused memory while Discord is in the background.",
+        description: "Wait before releasing unused memory after Discord is minimized or hidden.",
         markers: [15, 30, 60, 120, 300],
         default: 60,
-        onChange: handleVisibilityChange
+        onChange: applySettings
     },
     repeatCleanupMinutes: {
         type: OptionType.SLIDER,
-        description: "Repeat adaptive cleanup while Discord remains in the background.",
-        markers: [5, 15, 30, 60],
+        description: "Check for memory pressure again while Discord stays in the background. 0 disables it.",
+        markers: [0, 5, 15, 30, 60],
         default: 15,
-        onChange: handleVisibilityChange
+        onChange: applySettings
     },
     minimumTotalMemoryMb: {
         type: OptionType.SLIDER,
-        description: "Run automatic cleanup when all Discord processes exceed this memory usage.",
+        description: "Only clean up automatically when Discord exceeds this memory usage and system memory is low.",
         markers: [512, 768, 1024, 1536, 2048],
-        default: 768
+        default: 768,
+        onChange: applySettings
     },
     minimumSystemFreePercent: {
         type: OptionType.SLIDER,
-        description: "Run cleanup when free system memory falls to this percentage.",
+        description: "Only clean up automatically when free system memory falls to this percentage.",
         markers: [5, 10, 15, 20, 25],
-        default: 15
-    },
-    pauseDuringCalls: {
-        type: OptionType.BOOLEAN,
-        description: "Pause automatic cleanup during voice calls and screen sharing.",
-        default: true,
-        onChange: handleVisibilityChange
+        default: 15,
+        onChange: applySettings
     },
     aggressiveCleanup: {
         type: OptionType.BOOLEAN,
-        description: "Force V8 garbage collection during cleanup. This can briefly stutter Discord.",
+        description: "Force V8 garbage collection during manual cleanup. This can briefly stutter Discord.",
         default: false
     },
-    limitAnimatedImages: {
-        type: OptionType.BOOLEAN,
-        description: "Play newly loaded animated images once instead of looping them.",
-        default: false,
+    imageAnimationPolicy: {
+        type: OptionType.SELECT,
+        description: "Choose how newly loaded animated images play. Reload Discord to apply this to existing images.",
+        options: [
+            { label: "Play normally", value: "animate" },
+            { label: "Play once", value: "animateOnce", default: true },
+            { label: "Keep still", value: "noAnimation" }
+        ] as const,
         onChange: applySettings
     },
     disableSpellChecker: {
@@ -181,7 +163,7 @@ const settings = definePluginSettings({
 export default definePlugin({
     name: "RamOptimizer",
     description: "Adaptively reduces memory used by Discord's Electron processes while in the background.",
-    authors: [{ name: "irritably", id: 928787166916640838n }],
+    authors: [{ name: "irritably", id: 928787166916640838n }, { name: "zFrxncesck1", id: 456195985404592149n }],
     tags: ["Utility", "Performance"],
     enabledByDefault: false,
     searchTerms: ["memory", "ram", "electron", "performance"],
@@ -203,7 +185,6 @@ export default definePlugin({
                     true,
                     settings.store.aggressiveCleanup
                 );
-                if (result.status === "optimized") lastCleanupAt = Date.now();
                 sendBotMessage(ctx.channel.id, { content: formatResult(result) });
             }
         },
@@ -219,14 +200,14 @@ export default definePlugin({
 
     start() {
         started = true;
-        document.addEventListener("visibilitychange", handleVisibilityChange);
+        busy = hasRealtimeActivity();
+        for (const store of stores) store.addChangeListener?.(syncActivity);
         applySettings();
     },
 
     stop() {
         started = false;
-        clearCleanupTimer();
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-        void Native.restore();
+        for (const store of stores) store.removeChangeListener?.(syncActivity);
+        Native.restore().catch(ignore);
     }
 });

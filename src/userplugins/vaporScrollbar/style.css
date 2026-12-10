@@ -1,4 +1,8 @@
-/* MallCord VaporScrollbar - neon gradient scrollbars */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 ::-webkit-scrollbar-thumb {
     background: linear-gradient(180deg, #ff71ce, #b967ff, #01cdfe) !important;
     border-radius: 8px !important;

@@ -5,7 +5,6 @@
  */
 
 import type { MessageObject, SendMessageOptions } from "@api/MessageEvents";
-import ErrorBoundary from "@components/ErrorBoundary";
 import { ClockIcon } from "@components/Icons";
 import SettingsPlugin from "@plugins/_core/settings";
 import { Devs } from "@utils/constants";
@@ -13,27 +12,20 @@ import { LazyComponent } from "@utils/lazyReact";
 import definePlugin from "@utils/types";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@webpack/common";
 
-import RuntimeActivityButton from "../_kamidereCompat/RuntimeActivityButton";
-import { removeKamidereRuntimeTask, SEND_TRAIL_PURGE_TASK_ID } from "../_kamidereCompat/runtimeActivity";
+import { endPurge } from "./purge";
 import { settings } from "./settings";
-import { appendSentTrailRecord, clearSentTrailRecordsWhere, hasSentTrailRecord, mayHaveSentTrailRecord, mergeSentTrailRecordMedia, removeSentTrailRecord } from "./store";
+import { appendSentTrailRecord, hasSentTrailRecord, mayHaveSentTrailRecord, mergeSentTrailRecordMedia, removeSentTrailRecord, removeSentTrailRecords, stopStore } from "./store";
 import managedStyle from "./styles.css?managed";
 import type { MessageCreatePayload, MessageDeletePayload, MessageUpdatePayload, PendingSendDraft, SendTrailMessage, SentTrailRecord } from "./types";
 import { buildJumpLink, collectMessageMediaItems, getChannelRecipientIds, getMessageDisplayContent, getMessageTimestamp, getRecordPreview, hasMediaLinks, isForwardedMessage, makeAttachmentSignature, makeUploadSignature, normalizeContent } from "./utils";
 
 const DRAFT_TTL_MS = 20_000;
 const MIN_MATCH_SCORE = 4;
-const SEND_TRAIL_SETTINGS_KEY = "kamidere_send_trail";
-const HEADER_BAR_SETTINGS: ["showActivityButton"] = ["showActivityButton"];
+const SEND_TRAIL_SETTINGS_KEY = "send_trail";
 const SendTrailTab = LazyComponent(() => require("./SendTrailTab").default);
 
 let draftCounter = 0;
 const pendingDrafts = new Map<string, PendingSendDraft>();
-
-const ActivityButton = ErrorBoundary.wrap(() => {
-    const { showActivityButton } = settings.use(HEADER_BAR_SETTINGS);
-    return showActivityButton ? <RuntimeActivityButton /> : null;
-}, { noop: true });
 
 function cleanupExpiredDrafts() {
     if (!pendingDrafts.size) return;
@@ -175,7 +167,7 @@ function registerSendTrailSettingsTab() {
 
     SettingsPlugin.customEntries.push({
         key: SEND_TRAIL_SETTINGS_KEY,
-        title: "Kamidere Send Trail",
+        title: "Send Trail",
         Component: SendTrailTab,
         Icon: ClockIcon,
     });
@@ -189,20 +181,17 @@ export default definePlugin({
     enabledByDefault: false,
     managedStyle,
     requiresRestart: false,
-    dependencies: ["Settings", "MessageEventsAPI", "HeaderBarAPI"],
+    dependencies: ["Settings", "MessageEventsAPI"],
     settings,
-    headerBarButton: {
-        icon: ClockIcon,
-        render: () => <ActivityButton />
-    },
 
     start() {
         registerSendTrailSettingsTab();
     },
 
     stop() {
+        stopStore();
         pendingDrafts.clear();
-        removeKamidereRuntimeTask(SEND_TRAIL_PURGE_TASK_ID);
+        endPurge();
         unregisterSendTrailSettingsTab();
     },
 
@@ -233,9 +222,8 @@ export default definePlugin({
 
         async MESSAGE_DELETE_BULK({ ids, channelId }: { ids: string[]; channelId: string; }) {
             const userId = UserStore.getCurrentUser()?.id ?? null;
-            if (!userId) return;
-            const deletedIds = new Set(ids);
-            await clearSentTrailRecordsWhere(userId, record => record.channelId === channelId && deletedIds.has(record.messageId));
+            if (!userId || !ids.some(id => mayHaveSentTrailRecord(userId, channelId, id))) return;
+            await removeSentTrailRecords(userId, channelId, ids);
         },
     },
 });

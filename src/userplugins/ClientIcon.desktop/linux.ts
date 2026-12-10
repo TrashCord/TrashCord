@@ -4,13 +4,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { Logger } from "@utils/Logger";
 import { createHash } from "crypto";
 import { app, nativeImage } from "electron";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, isAbsolute, join, normalize, sep } from "path";
-
-const logger = new Logger("ClientIcon");
 
 function dataRoots() {
     const home = process.env.XDG_DATA_HOME;
@@ -151,9 +148,7 @@ export function linuxOriginalIcon(backupDir: string) {
     let entries: ReturnType<typeof desktopEntries> = [];
     try {
         entries = desktopEntries();
-    } catch {
-        logger.warn("The application menu could not be scanned for the original icon.");
-    }
+    } catch { }
     for (const { source, target } of entries) {
         try {
             const backup = backupPath(backupDir, target);
@@ -167,9 +162,7 @@ export function linuxOriginalIcon(backupDir: string) {
                     candidates.push(join(root, "pixmaps", icon + ".png"));
                 }
             }
-        } catch {
-            logger.warn("A launcher could not be read while finding the original icon.");
-        }
+        } catch { }
     }
     for (const path of candidates) {
         if (!existsSync(path)) continue;

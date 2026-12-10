@@ -1,4 +1,8 @@
-/* ChatLockButton – Overlay Internal Styles */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
 /* Discord fades the top/bottom edges of the message list via a CSS mask
    on its container. Since our overlay renders inside that same container,

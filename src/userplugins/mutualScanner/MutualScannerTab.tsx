@@ -7,18 +7,17 @@
 import { Button, TextButton } from "@components/Button";
 import { Card } from "@components/Card";
 import { Heading } from "@components/Heading";
-import { ClockIcon, CloudUploadIcon, FolderIcon, LinkIcon, LogIcon, MagnifyingGlassIcon, RestartIcon } from "@components/Icons";
+import { CloudUploadIcon, FolderIcon, LogIcon, MagnifyingGlassIcon, RestartIcon } from "@components/Icons";
 import { Notice } from "@components/Notice";
 import { Paragraph } from "@components/Paragraph";
 import { SettingsTab, wrapTab } from "@components/settings";
-import { SpecialCard } from "@components/settings/SpecialCard";
 import { Switch } from "@components/Switch";
 import { classNameFactory } from "@utils/css";
 import { openUserProfile } from "@utils/discord";
 import { Margins } from "@utils/margins";
 import { Alerts, GuildMemberCountStore, GuildStore, React, UserStore, useStateFromStores } from "@webpack/common";
 
-import { BRAND_ICON_DATA_URL, BRAND_NAME } from "../_kamidereCompat/branding";
+import { BRAND_ICON_DATA_URL, BRAND_NAME } from "./branding";
 import {
     clearHydratedGuildSnapshot,
     clearHydratedGuildSnapshots,
@@ -66,9 +65,6 @@ const cl = classNameFactory("vc-mutual-scanner-");
 
 const MATCH_PREVIEW = 20;
 const LIVE_LIMIT = 30;
-const HERO_BACKGROUND = `data:image/svg+xml;utf8,${encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600"><rect width="1200" height="600" fill="#1a222c"/><circle cx="920" cy="160" r="170" fill="#7ca7d4" opacity=".1"/><circle cx="250" cy="460" r="190" fill="#f0c26f" opacity=".1"/></svg>',
-)}`;
 
 type NumericField = "requestDelayMs" | "maxMembersPerGuild" | "warmupTimeoutMs" | "warmupMemberBudget";
 type ToggleField = "includeBots" | "skipExistingFriends" | "warmMemberCacheBeforeScan";
@@ -117,16 +113,6 @@ function buildRunQuery(run: MutualScannerRun) {
         run.status,
         ...run.matches.flatMap(match => [match.label, match.userId, ...match.guildNames]),
     ].join(" ").toLowerCase();
-}
-
-function MetricTag({ icon, label, value }: { icon: React.ReactNode; label: string; value: string; }) {
-    return (
-        <span className={cl("hero-tag")}>
-            {icon}
-            <span className={cl("hero-tag-value")}>{value}</span>
-            <span className={cl("hero-tag-label")}>{label}</span>
-        </span>
-    );
 }
 
 function ScanStatusBanner({
@@ -245,7 +231,7 @@ const RunCard = React.memo(function RunCard({
     const shown = expanded ? run.matches : run.matches.slice(0, MATCH_PREVIEW);
 
     return (
-        <Card className={cl("run-card")} defaultPadding>
+        <Card className={cl("run-card")}>
             <div className={cl("row")}>
                 <div className={cl("grow")}>
                     <Heading tag="h4" className={Margins.reset}>{run.scopeLabel}</Heading>
@@ -318,7 +304,7 @@ const HydrationCacheRow = React.memo(function HydrationCacheRow({
     const tone = quality === "partial" ? "failed" : quality === "cancelled" ? "cancelled" : quality === "stale" ? "running" : "completed";
 
     return (
-        <Card className={cl("run-card")} defaultPadding>
+        <Card className={cl("run-card")}>
             <div className={cl("row")}>
                 <div className={cl("grow")}>
                     <Heading tag="h4" className={Margins.reset}>{GuildStore.getGuild(snapshot.guildId)?.name ?? snapshot.guildId}</Heading>
@@ -422,7 +408,7 @@ const ToggleRow = React.memo(function ToggleRow({
 }) {
     return (
         <div className={cl("toggle-row")}>
-            <div>
+            <div className={cl("grow")}>
                 <Heading tag="h4" className={Margins.reset}>{title}</Heading>
                 <Paragraph className={cl("muted")}>{description}</Paragraph>
             </div>
@@ -487,11 +473,11 @@ const ScopePanel = React.memo(function ScopePanel({
     };
 
     return (
-        <Card className={cl("panel")} defaultPadding>
+        <Card className={cl("panel")}>
             <div className={cl("row", "head")}>
                 <div className={cl("grow")}>
-                    <Heading tag="h4">Server Scope</Heading>
-                    <Paragraph className={cl("muted")}>Pick the servers whose members should be checked for any mutual friend relationship with your account.</Paragraph>
+                    <Heading tag="h4" className={Margins.reset}>Server Scope</Heading>
+                    <Paragraph className={cl("muted")}>Servers whose members will be checked.</Paragraph>
                 </div>
                 <div className={cl("chips")}>
                     <TextButton variant="secondary" disabled={scanActive || warmup.active || filtered.length === 0} onClick={() => void updateMutualScannerConfig(userId, { selectedGuildIds: filtered.map(guild => guild.id) })}>Select visible</TextButton>
@@ -533,13 +519,13 @@ const ScopePanel = React.memo(function ScopePanel({
                         ? warmup.status ?? "Hydrating selected servers into the local cache."
                         : count > 0
                             ? `${plural(count, "server")} selected for scan and optional cache warmup.`
-                            : "Select one or more servers, then start the scan or pre-warm the member cache from the upload button."}
+                            : "Select servers, then scan or pre-warm the cache."}
                 </Paragraph>
                 <span className={cl("badge")}>{count} selected</span>
             </div>
 
             {progress && (
-                <Card className={cl("sub-card")} defaultPadding>
+                <Card className={cl("sub-card")}>
                     <div className={cl("row")}>
                         <div className={cl("grow")}>
                             <Heading tag="h4" className={Margins.reset}>Manual Cache Warmup</Heading>
@@ -624,11 +610,11 @@ const LivePanel = React.memo(function LivePanel({
     });
 
     return (
-        <Card className={cl("panel")} defaultPadding>
+        <Card className={cl("panel")}>
             <div className={cl("row", "head")}>
                 <div className={cl("grow")}>
-                    <Heading tag="h4">Live Run</Heading>
-                    <Paragraph className={cl("muted")}>Run the sweep sequentially, watch matches appear, and stop it at any time.</Paragraph>
+                    <Heading tag="h4" className={Margins.reset}>Live Run</Heading>
+                    <Paragraph className={cl("muted")}>Sequential scan with live matches.</Paragraph>
                 </div>
                 <span className={cl("badge")}>{locked ? formatProgress(progress) : "Idle"}</span>
             </div>
@@ -642,9 +628,9 @@ const LivePanel = React.memo(function LivePanel({
                 </div>
 
                 <div className={cl("toggle-grid")}>
-                    <ToggleRow userId={userId} field="includeBots" title="Include bots" description="Leave off if you only care about human accounts." checked={config.includeBots} />
-                    <ToggleRow userId={userId} field="skipExistingFriends" title="Skip users already in your friends" description="Useful if you only want new or non-friend candidates." checked={config.skipExistingFriends} />
-                    <ToggleRow userId={userId} field="warmMemberCacheBeforeScan" title="Warm member cache before scan" description="Attempts to expand each selected guild beyond what is already in GuildMemberStore before scanning." checked={config.warmMemberCacheBeforeScan} />
+                    <ToggleRow userId={userId} field="includeBots" title="Include bots" description="Off = humans only." checked={config.includeBots} />
+                    <ToggleRow userId={userId} field="skipExistingFriends" title="Skip users already in your friends" description="Only non-friend candidates." checked={config.skipExistingFriends} />
+                    <ToggleRow userId={userId} field="warmMemberCacheBeforeScan" title="Warm member cache before scan" description="Expand each server cache before scanning." checked={config.warmMemberCacheBeforeScan} />
                 </div>
             </div>
 
@@ -679,10 +665,10 @@ const LivePanel = React.memo(function LivePanel({
 
             <div className={cl("list")}>
                 {liveMatches.length === 0 && !locked && (
-                    <Card className={cl("empty")} defaultPadding>
+                    <Card className={cl("empty")}>
                         <MagnifyingGlassIcon className={cl("empty-icon")} />
-                        <Heading tag="h4">Run a scan to populate live matches</Heading>
-                        <Paragraph className={cl("muted")}>Results appear here as soon as the scanner finds profiles with any mutual friend relationship. Saved runs stay in history.</Paragraph>
+                        <Heading tag="h4" className={Margins.reset}>Run a scan to populate live matches</Heading>
+                        <Paragraph className={cl("muted")}>Matches appear here as they are found.</Paragraph>
                     </Card>
                 )}
 
@@ -695,13 +681,13 @@ const LivePanel = React.memo(function LivePanel({
 
             {result?.status === "completed" && result.stats.countOnlyMatches > 0 && (
                 <Notice.Info className={cl("notice")}>
-                    {result.stats.countOnlyMatches} matches were accepted from mutual-friend count data only. Those are valid `has mutual` hits, but the client did not expose the resolved mutual-friend names for them.
+                    {result.stats.countOnlyMatches} matches come from mutual-friend counts only; names were not exposed by the client.
                 </Notice.Info>
             )}
 
             {config.warmMemberCacheBeforeScan && (
                 <Notice.Info className={cl("notice")}>
-                    Warmup runs one guild at a time through the shared hydration service. It can reuse a temporary local member index from recent runs, stops on timeout, or earlier if the per-guild member budget is reached. Set the budget to 0 for no member cap.
+                    Warmup runs one server at a time, reuses recent local indexes, and stops on timeout or budget. Budget 0 means no cap.
                 </Notice.Info>
             )}
         </Card>
@@ -730,11 +716,11 @@ const HistoryPanel = React.memo(function HistoryPanel({
     const remove = React.useCallback((runId: string) => void removeMutualScannerRun(userId, runId), [userId]);
 
     return (
-        <Card className={cl("panel")} defaultPadding>
+        <Card className={cl("panel")}>
             <div className={cl("row", "head")}>
                 <div className={cl("grow")}>
-                    <Heading tag="h4">Run History</Heading>
-                    <Paragraph className={cl("muted")}>Saved locally per account on this device.</Paragraph>
+                    <Heading tag="h4" className={Margins.reset}>Run History</Heading>
+                    <Paragraph className={cl("muted")}>Saved locally per account.</Paragraph>
                 </div>
                 <span className={cl("badge")}>{runs.length} runs</span>
             </div>
@@ -755,10 +741,10 @@ const HistoryPanel = React.memo(function HistoryPanel({
                 {pending && <Paragraph className={cl("muted")}>Loading history...</Paragraph>}
 
                 {!pending && visible.length === 0 && (
-                    <Card className={cl("empty")} defaultPadding>
+                    <Card className={cl("empty")}>
                         <LogIcon className={cl("empty-icon")} />
-                        <Heading tag="h4">No saved runs match this filter</Heading>
-                        <Paragraph className={cl("muted")}>Broaden the search or run a new scan to build a stronger local history.</Paragraph>
+                        <Heading tag="h4" className={Margins.reset}>No saved runs match this filter</Heading>
+                        <Paragraph className={cl("muted")}>Try a different search or run a new scan.</Paragraph>
                     </Card>
                 )}
 
@@ -849,11 +835,11 @@ const CachePanel = React.memo(function CachePanel({
     });
 
     return (
-        <Card className={cl("panel")} defaultPadding>
+        <Card className={cl("panel")}>
             <div className={cl("row", "head")}>
                 <div className={cl("grow")}>
-                    <Heading tag="h4">Hydration Cache</Heading>
-                    <Paragraph className={cl("muted")}>Temporary member-index snapshots reused by the shared hydration service.</Paragraph>
+                    <Heading tag="h4" className={Margins.reset}>Hydration Cache</Heading>
+                    <Paragraph className={cl("muted")}>Temporary member-index snapshots.</Paragraph>
                 </div>
                 <div className={cl("chips")}>
                     <span className={cl("badge")}>{snapshots.length} cached</span>
@@ -876,10 +862,10 @@ const CachePanel = React.memo(function CachePanel({
                 {loading && <Paragraph className={cl("muted")}>Loading cache...</Paragraph>}
 
                 {!loading && snapshots.length === 0 && (
-                    <Card className={cl("empty")} defaultPadding>
+                    <Card className={cl("empty")}>
                         <CloudUploadIcon className={cl("empty-icon")} />
-                        <Heading tag="h4">No hydration snapshots yet</Heading>
-                        <Paragraph className={cl("muted")}>Run a warmup-enabled scan and the selected guilds will start building temporary local member indexes here.</Paragraph>
+                        <Heading tag="h4" className={Margins.reset}>No hydration snapshots yet</Heading>
+                        <Paragraph className={cl("muted")}>Run a warmup-enabled scan to build indexes.</Paragraph>
                     </Card>
                 )}
 
@@ -910,24 +896,17 @@ function MutualScannerAccount({ userId }: { userId: string | null; }) {
     return (
         <SettingsTab>
             <div className={cl("shell")}>
-                <SpecialCard
-                    title="Mutual Scanner"
-                    subtitle="Any-mutual sweep"
-                    description={`Select the servers you want to inspect and ${BRAND_NAME} will locally scan cached members to find profiles that share at least one mutual friend with your account.`}
-                    cardImage={BRAND_ICON_DATA_URL}
-                    backgroundImage={HERO_BACKGROUND}
-                    backgroundColor="#23211a"
-                >
-                    <div className={cl("chips", "hero")}>
-                        <MetricTag icon={<LinkIcon width={14} height={14} />} label="Match mode" value="Any mutual" />
-                        <MetricTag icon={<FolderIcon width={14} height={14} />} label="Selected servers" value={String(data.config.selectedGuildIds.length)} />
-                        <MetricTag icon={<ClockIcon width={14} height={14} />} label="Saved runs" value={String(data.runs.length)} />
+                <div className={cl("header")}>
+                    <img className={cl("brand")} src={BRAND_ICON_DATA_URL} alt="" decoding="async" />
+                    <div className={cl("grow")}>
+                        <Heading tag="h3" className={Margins.reset}>Mutual Scanner</Heading>
+                        <Paragraph className={cl("muted")}>{`${BRAND_NAME} scans cached members of the selected servers locally for anyone who shares a mutual friend with you. Large servers may be incomplete.`}</Paragraph>
                     </div>
-                </SpecialCard>
-
-                <Notice.Info className={Margins.top20} style={{ width: "100%" }}>
-                    The scan is local to this client session. It uses your current Discord state, selected guild member caches, and user profile mutual data already accessible to the client. Large servers may take time and not every member is guaranteed to be loaded in cache.
-                </Notice.Info>
+                    <div className={cl("chips")}>
+                        <span className={cl("badge")}>{plural(data.config.selectedGuildIds.length, "server")}</span>
+                        <span className={cl("badge", "quiet")}>{plural(data.runs.length, "run")}</span>
+                    </div>
+                </div>
 
                 <div className={cl("layout")}>
                     <div className={cl("column")}>

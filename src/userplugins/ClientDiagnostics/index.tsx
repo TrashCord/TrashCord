@@ -9,13 +9,14 @@ import managedStyle from "./style.css?managed";
 import { showNotification } from "@api/Notifications";
 import { isPluginEnabled, plugins } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
-import { Text } from "@components/Text";
+import { BaseText } from "@components/BaseText";
 import { Button } from "@components/Button";
 import { CodeBlock } from "@components/CodeBlock";
 import ErrorBoundary from "@components/ErrorBoundary";
+import { Flex } from "@components/Flex";
+import { FormSwitch } from "@components/FormSwitch";
 import { ClockIcon, CopyIcon, MagnifyingGlassIcon, ResetIcon } from "@components/Icons";
-// import { isGhostClientActive } from "../ghostClient/settings";
-const isGhostClientActive = () => false;
+import { isGhostClientActive } from "../ghostClient/settings";
 import SettingsPlugin from "@plugins/_core/settings";
 import { IS_LINUX } from "@utils/constants";
 import { classNameFactory } from "@utils/css";
@@ -31,7 +32,7 @@ import { ClientHealthPage, resetHealth, startHealth, stopHealth } from "./health
 import { startResourceMonitor, stopResourceMonitor } from "./resourceMonitor";
 
 type SortBy = "impact" | "cpu" | "memory" | "calls" | "resources";
-type ClientDiagnosticsTab = "diagnostics" | "analysis" | "monitor" | "health" | "guide";
+type ClientDiagnosticsTab = "diagnostics" | "analysis" | "monitor" | "health" | "guide" | "settings";
 type SettingKey = "sortBy" | "showDisabled" | "showApiPlugins" | "refreshMs";
 type ResourceKey = "intervals" | "pendingTimeouts" | "animationFrames" | "listeners";
 type AnyCallback = (this: unknown, ...args: never[]) => unknown;
@@ -49,6 +50,7 @@ interface PerformanceWithMemory extends Performance {
 interface ActiveContext {
     pluginName: string;
     surface: string;
+    session: object;
 }
 
 interface SurfaceStats {
@@ -71,6 +73,8 @@ interface PluginStats {
     heapIncrease: number;
     heapDecrease: number;
     lastHeapDelta: number;
+    memorySamples: number;
+    nextMemorySample: number;
     intervals: number;
     pendingTimeouts: number;
     animationFrames: number;
@@ -92,6 +96,12 @@ interface SourceSnippet {
     surface: string;
     label: string;
     code: string;
+    source?: WeakRef<object>;
+}
+
+interface ListenerOwner {
+    pluginName: string;
+    cleanup?(): void;
 }
 
 interface ImpactReason {
@@ -107,7 +117,6 @@ interface ImpactAnalysisItem {
     recommendation: string;
     shouldDisable: boolean;
     summary: string;
-    snippets: SourceSnippet[];
 }
 
 const PLUGIN_NAME = "ClientDiagnostics";
@@ -139,7 +148,7 @@ const GUIDE_ITEMS = [
     },
     {
         label: "Heap net",
-        description: "Shows positive JavaScript heap deltas minus observed decreases during plugin calls. It uses Chromium heap data, so it does not represent the full process RAM."
+        description: "Shows increases minus decreases in sampled plugin heap measurements. It uses Chromium heap data, so it does not represent the full process RAM."
     },
     {
         label: "Resources",
@@ -183,6 +192,18 @@ const MONITOR_GUIDE_ITEMS = [
 ] satisfies Array<{ label: string; description: string; }>;
 
 const settings = definePluginSettings({
+    profilingEnabled: {
+        type: OptionType.BOOLEAN,
+        displayName: "Collect diagnostics",
+        description: "Collect plugin timings, heap usage, and client health. Turning collection off also pauses lag notifications and automatic resource restarts.",
+        default: true,
+        onChange: syncProfiling
+    },
+    profilingPause: {
+        type: OptionType.COMPONENT,
+        component: ProfilingPauseControls,
+        default: null
+    },
     sortBy: {
         type: OptionType.SELECT,
         description: "Controls the default sorting in the diagnostics table.",
@@ -218,13 +239,20 @@ const settings = definePluginSettings({
     },
     trackMemory: {
         type: OptionType.BOOLEAN,
-        description: "Measure Chromium JS heap deltas when available.",
+        description: "Measure sampled Chromium JS heap changes when available.",
         default: true
+    },
+    memorySamplingMs: {
+        type: OptionType.SLIDER,
+        displayName: "Memory sampling interval (ms)",
+        description: "Minimum time between heap measurements for each plugin. Set to 0 to measure every callback.",
+        markers: [0, 100, 250, 1000],
+        default: 100
     },
     lagNotifications: {
         type: OptionType.BOOLEAN,
         description: "Send a notification when a plugin may make Discord lag.",
-        default: false,
+        default: true,
         onChange: syncLagNotifications
     },
     autoRestart: {
@@ -284,28 +312,28 @@ const settings = definePluginSettings({
         disabled: () => !settings.store.autoRestart,
         onChange: syncResourceMonitor
     }
-}).withPrivateSettings<{ lastResourceRestartAt?: number; }>();
+}).withPrivateSettings<{ lastResourceRestartAt?: number; pausedUntil?: number; }>();
+
+const PROFILING_KEYS: ("profilingEnabled" | "pausedUntil")[] = ["profilingEnabled", "pausedUntil"];
 
 const activeStack: ActiveContext[] = [];
 const stats = new Map<string, PluginStats>();
-const measuredFunctions = new WeakSet<object>();
+const measuredFunctions = new WeakMap<object, AnyCallback>();
 const intervalOwners = new Map<number, string>();
 const timeoutOwners = new Map<number, string>();
 const frameOwners = new Map<number, string>();
-const listenerOwners = new WeakMap<EventTarget, Map<string, Map<EventListenerOrEventListenerObject, string>>>();
+let listenerOwners = new WeakMap<EventTarget, Map<string, Map<EventListenerOrEventListenerObject, ListenerOwner>>>();
 const listenerCountByPlugin = new Map<string, number>();
 const sourceSnippets = new Map<string, SourceSnippet[]>();
+const sourceCode = new WeakMap<object, string>();
+const patchSnippets = new WeakMap<Plugin, SourceSnippet[]>();
 
 let startedAt = Date.now();
-let originalSetTimeout: typeof window.setTimeout | undefined;
-let originalClearTimeout: typeof window.clearTimeout | undefined;
-let originalSetInterval: typeof window.setInterval | undefined;
-let originalClearInterval: typeof window.clearInterval | undefined;
-let originalRequestAnimationFrame: typeof window.requestAnimationFrame | undefined;
-let originalCancelAnimationFrame: typeof window.cancelAnimationFrame | undefined;
-let originalAddEventListener: typeof EventTarget.prototype.addEventListener | undefined;
-let originalRemoveEventListener: typeof EventTarget.prototype.removeEventListener | undefined;
+let restoreGlobalProbes: (() => void) | undefined;
+let profilingSession: object | undefined;
+let resumeTimer: number | undefined;
 let lagNotificationInterval: number | undefined;
+let lagNotificationPending = false;
 let pluginStarted = false;
 const lagNotificationTimes = new Map<string, number>();
 
@@ -324,6 +352,8 @@ function createPluginStats(pluginName: string): PluginStats {
         heapIncrease: 0,
         heapDecrease: 0,
         lastHeapDelta: 0,
+        memorySamples: 0,
+        nextMemorySample: 0,
         intervals: 0,
         pendingTimeouts: 0,
         animationFrames: 0,
@@ -356,18 +386,13 @@ function getSurfaceStats(stat: PluginStats, surface: string) {
 }
 
 function getHeapUsed() {
-    if (!settings.store.trackMemory) return undefined;
-
     const { memory } = (performance as PerformanceWithMemory);
-    return typeof memory?.usedJSHeapSize === "number"
-        ? memory.usedJSHeapSize
-        : undefined;
+    return memory?.usedJSHeapSize;
 }
 
-function recordCall(pluginName: string, surface: string, duration: number, failed: boolean, beforeHeap?: number, afterHeap?: number) {
-    const stat = getPluginStats(pluginName);
+function recordCall(stat: PluginStats, surface: string, duration: number, failed: boolean, beforeHeap?: number, afterHeap?: number) {
     const surfaceStat = getSurfaceStats(stat, surface);
-    const isSlow = duration >= settings.store.slowCallThresholdMs;
+    const isSlow = duration >= (settings.plain.slowCallThresholdMs ?? settings.def.slowCallThresholdMs.default);
 
     stat.calls++;
     stat.totalMs += duration;
@@ -386,6 +411,7 @@ function recordCall(pluginName: string, surface: string, duration: number, faile
     if (failed) stat.errors++;
 
     if (beforeHeap !== undefined && afterHeap !== undefined) {
+        stat.memorySamples++;
         const delta = afterHeap - beforeHeap;
         stat.lastHeapDelta = delta;
 
@@ -394,7 +420,9 @@ function recordCall(pluginName: string, surface: string, duration: number, faile
     }
 }
 
-function recordAsync(pluginName: string, surface: string, duration: number, failed: boolean) {
+function recordAsync(session: object, pluginName: string, surface: string, duration: number, failed: boolean) {
+    if (session !== profilingSession) return;
+
     const stat = getPluginStats(pluginName);
     const surfaceStat = getSurfaceStats(stat, surface);
 
@@ -420,91 +448,129 @@ function normalizeCodeSnippet(code: string) {
 }
 
 function stringifyCodePart(value: unknown) {
-    if (typeof value === "function") return normalizeCodeSnippet(value.toString());
+    if (typeof value === "function") {
+        let code = sourceCode.get(value);
+        if (code === undefined) {
+            code = normalizeCodeSnippet(value.toString());
+            sourceCode.set(value, code);
+        }
+        return code;
+    }
     if (value instanceof RegExp) return value.toString();
     if (typeof value === "string") return value;
     return String(value);
 }
 
 function rememberSourceSnippet(pluginName: string, surface: string, label: string, source: unknown) {
-    const code = normalizeCodeSnippet(stringifyCodePart(source));
-    if (!code || code.includes("[native code]")) return;
+    if (typeof source !== "function") return;
 
     const snippets = sourceSnippets.get(pluginName) ?? [];
-    if (snippets.some(snippet => snippet.surface === surface && snippet.code === code)) return;
+    for (const snippet of snippets) {
+        if (snippet.surface === surface && snippet.source?.deref() === source) return;
+    }
+    const reference = new WeakRef(source);
 
-    snippets.push({ surface, label, code });
+    let code: string | undefined;
+    snippets.push({
+        surface, label, source: reference,
+        get code() {
+            const callback = reference.deref();
+            return code ??= callback ? stringifyCodePart(callback) : "";
+        }
+    });
     if (snippets.length > 30) snippets.shift();
     sourceSnippets.set(pluginName, snippets);
 }
 
-function runMeasured<T>(pluginName: string, surface: string, callback: () => T): T {
-    const beforeHeap = getHeapUsed();
-    const start = performance.now();
+function runMeasured<T extends AnyCallback>(context: ActiveContext, original: T, receiver: ThisParameterType<T>, args: Parameters<T>): ReturnType<T> {
+    const { pluginName, surface, session } = context;
+    const stat = getPluginStats(pluginName);
+    const { trackMemory = settings.def.trackMemory.default, memorySamplingMs = settings.def.memorySamplingMs.default } = settings.plain;
+    let start = performance.now();
+    const sampleMemory = trackMemory && (memorySamplingMs === 0 || start >= stat.nextMemorySample);
+    const beforeHeap = sampleMemory ? getHeapUsed() : undefined;
+    if (sampleMemory) {
+        stat.nextMemorySample = start + memorySamplingMs;
+        start = performance.now();
+    }
     let failed = true;
 
-    activeStack.push({ pluginName, surface });
+    activeStack.push(context);
 
     try {
-        const result = callback();
+        const result = original.apply(receiver, args) as ReturnType<T>;
 
-        if (isPromiseLike(result)) {
+        if (session === profilingSession && isPromiseLike(result)) {
             const asyncStart = performance.now();
             void Promise.resolve(result).then(
-                () => recordAsync(pluginName, surface, performance.now() - asyncStart, false),
-                () => recordAsync(pluginName, surface, performance.now() - asyncStart, true)
+                () => recordAsync(session, pluginName, surface, performance.now() - asyncStart, false),
+                () => recordAsync(session, pluginName, surface, performance.now() - asyncStart, true)
             );
         }
 
         failed = false;
         return result;
     } finally {
-        const end = performance.now();
         activeStack.pop();
-        if (activeStack.length === 0) recordHealthCallback(pluginName, surface, start, end);
-        recordCall(pluginName, surface, end - start, failed, beforeHeap, getHeapUsed());
+        if (session === profilingSession) {
+            const end = performance.now();
+            if (activeStack.length === 0) recordHealthCallback(pluginName, surface, start, end);
+            recordCall(stat, surface, end - start, failed, beforeHeap, beforeHeap === undefined ? undefined : getHeapUsed());
+        }
     }
 }
 
 function wrapMeasured<T extends AnyCallback>(pluginName: string, surface: string, original: T): T {
+    let context: ActiveContext | undefined;
     const wrapped = function (this: ThisParameterType<T>, ...args: Parameters<T>): ReturnType<T> {
-        return runMeasured(pluginName, surface, () => original.apply(this, args)) as ReturnType<T>;
+        const session = profilingSession;
+        if (!session) return original.apply(this, args) as ReturnType<T>;
+        if (context?.session !== session) context = { pluginName, surface, session };
+        return runMeasured(context, original, this, args);
     } as T;
 
-    measuredFunctions.add(wrapped);
+    measuredFunctions.set(wrapped, original);
     return wrapped;
 }
 
 function wrapObjectMethod(owner: Record<PropertyKey, unknown>, key: string, pluginName: string, surface: string) {
     const original = owner[key];
 
-    if (typeof original !== "function" || measuredFunctions.has(original)) return;
+    if (typeof original !== "function") return;
 
-    rememberSourceSnippet(pluginName, surface, `${surface} callback`, original);
-    owner[key] = wrapMeasured(pluginName, surface, original as AnyCallback);
+    rememberSourceSnippet(pluginName, surface, `${surface} callback`, measuredFunctions.get(original) ?? original);
+    if (!measuredFunctions.has(original)) owner[key] = wrapMeasured(pluginName, surface, original as AnyCallback);
 }
 
 function asRecord(value: unknown) {
     return isObject(value) ? value as Record<PropertyKey, unknown> : null;
 }
 
-function rememberPatchSnippets(plugin: Plugin) {
+function getPatchSnippets(plugin: Plugin): SourceSnippet[] {
+    const cached = patchSnippets.get(plugin);
+    if (cached) return cached;
+
+    const snippets: SourceSnippet[] = [];
     for (const [patchIndex, patch] of (plugin.patches ?? []).entries()) {
         const replacements = Array.isArray(patch.replacement) ? patch.replacement : [patch.replacement];
 
         for (const [replacementIndex, replacement] of replacements.entries()) {
-            rememberSourceSnippet(
-                plugin.name,
-                "patch",
-                `patch ${patchIndex + 1}.${replacementIndex + 1}`,
-                [
-                    `find: ${stringifyCodePart(patch.find)}`,
-                    `match: ${stringifyCodePart(replacement.match)}`,
-                    `replace: ${stringifyCodePart(replacement.replace)}`
-                ].join("\n")
-            );
+            let code: string | undefined;
+            snippets.push({
+                surface: "patch",
+                label: `patch ${patchIndex + 1}.${replacementIndex + 1}`,
+                get code() {
+                    return code ??= normalizeCodeSnippet([
+                        `find: ${stringifyCodePart(patch.find)}`,
+                        `match: ${stringifyCodePart(replacement.match)}`,
+                        `replace: ${stringifyCodePart(replacement.replace)}`
+                    ].join("\n"));
+                }
+            });
         }
     }
+    patchSnippets.set(plugin, snippets);
+    return snippets;
 }
 
 function instrumentPlugin(plugin: Plugin) {
@@ -512,8 +578,6 @@ function instrumentPlugin(plugin: Plugin) {
 
     const pluginRecord = asRecord(plugin);
     if (!pluginRecord) return;
-
-    rememberPatchSnippets(plugin);
 
     wrapObjectMethod(pluginRecord, "start", plugin.name, "start");
     wrapObjectMethod(pluginRecord, "stop", plugin.name, "stop");
@@ -574,7 +638,7 @@ function instrumentPlugin(plugin: Plugin) {
 
 function currentContext() {
     const context = activeStack[activeStack.length - 1];
-    return context?.pluginName === PLUGIN_NAME ? undefined : context;
+    if (context && context.session === profilingSession && context.pluginName !== PLUGIN_NAME) return context;
 }
 
 function changeResource(pluginName: string, key: ResourceKey, delta: 1 | -1) {
@@ -636,51 +700,54 @@ function rememberListener(target: EventTarget, type: string, listener: EventList
 
     if (listeners.has(listener)) return;
 
-    listeners.set(listener, pluginName);
+    const owner: ListenerOwner = { pluginName };
+    listeners.set(listener, owner);
     rememberSourceSnippet(pluginName, `event listener ${type}`, `event listener ${type}`, getListenerSource(listener));
     changeListenerCount(pluginName, 1);
+    return owner;
 }
 
 function forgetListener(target: EventTarget, type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) {
     const targetListeners = listenerOwners.get(target);
     const key = getEventKey(type, options);
     const listeners = targetListeners?.get(key);
-    const pluginName = listeners?.get(listener);
+    const owner = listeners?.get(listener);
 
-    if (!pluginName) return;
+    if (!owner) return;
 
+    owner.cleanup?.();
     listeners?.delete(listener);
     if (listeners?.size === 0) targetListeners?.delete(key);
-    changeListenerCount(pluginName, -1);
+    changeListenerCount(owner.pluginName, -1);
 }
 
 function installGlobalProbes() {
-    if (originalSetTimeout) return;
-
-    originalSetTimeout = window.setTimeout;
-    originalClearTimeout = window.clearTimeout;
-    originalSetInterval = window.setInterval;
-    originalClearInterval = window.clearInterval;
-    originalRequestAnimationFrame = window.requestAnimationFrame;
-    originalCancelAnimationFrame = window.cancelAnimationFrame;
-    originalAddEventListener = EventTarget.prototype.addEventListener;
-    originalRemoveEventListener = EventTarget.prototype.removeEventListener;
+    const originalSetTimeout = window.setTimeout;
+    const originalClearTimeout = window.clearTimeout;
+    const originalSetInterval = window.setInterval;
+    const originalClearInterval = window.clearInterval;
+    const originalRequestAnimationFrame = window.requestAnimationFrame;
+    const originalCancelAnimationFrame = window.cancelAnimationFrame;
+    const originalAddEventListener = EventTarget.prototype.addEventListener;
+    const originalRemoveEventListener = EventTarget.prototype.removeEventListener;
+    const probeListeners = new AbortController();
 
     window.setTimeout = ((handler: string | ((...args: unknown[]) => void), timeout?: number, ...args: unknown[]) => {
         const context = currentContext();
 
         if (!context || typeof handler !== "function") {
-            return originalSetTimeout!(handler, timeout, ...args);
+            return originalSetTimeout(handler, timeout, ...args);
         }
 
         let id = 0;
+        const measured = wrapMeasured(context.pluginName, "timeout", handler);
         const wrapped = (...callbackArgs: unknown[]) => {
             forgetResource(timeoutOwners, id, "pendingTimeouts");
-            return runMeasured(context.pluginName, "timeout", () => handler(...callbackArgs));
+            return measured(...callbackArgs);
         };
 
         rememberSourceSnippet(context.pluginName, "timeout", "setTimeout callback", handler);
-        id = originalSetTimeout!(wrapped, timeout, ...args);
+        id = originalSetTimeout(wrapped, timeout, ...args);
         rememberResource(timeoutOwners, id, context.pluginName, "pendingTimeouts");
         return id;
     }) as typeof window.setTimeout;
@@ -690,19 +757,18 @@ function installGlobalProbes() {
             forgetResource(timeoutOwners, id, "pendingTimeouts");
             forgetResource(intervalOwners, id, "intervals");
         }
-        return originalClearTimeout!(id);
+        return originalClearTimeout(id);
     }) as typeof window.clearTimeout;
 
     window.setInterval = ((handler: string | ((...args: unknown[]) => void), timeout?: number, ...args: unknown[]) => {
         const context = currentContext();
 
         if (!context || typeof handler !== "function") {
-            return originalSetInterval!(handler, timeout, ...args);
+            return originalSetInterval(handler, timeout, ...args);
         }
 
-        const wrapped = (...callbackArgs: unknown[]) =>
-            runMeasured(context.pluginName, "interval", () => handler(...callbackArgs));
-        const id = originalSetInterval!(wrapped, timeout, ...args);
+        const wrapped = wrapMeasured(context.pluginName, "interval", handler);
+        const id = originalSetInterval(wrapped, timeout, ...args);
 
         rememberSourceSnippet(context.pluginName, "interval", "setInterval callback", handler);
         rememberResource(intervalOwners, id, context.pluginName, "intervals");
@@ -714,75 +780,71 @@ function installGlobalProbes() {
             forgetResource(intervalOwners, id, "intervals");
             forgetResource(timeoutOwners, id, "pendingTimeouts");
         }
-        return originalClearInterval!(id);
+        return originalClearInterval(id);
     }) as typeof window.clearInterval;
 
     window.requestAnimationFrame = callback => {
         const context = currentContext();
 
-        if (!context) return originalRequestAnimationFrame!(callback);
+        if (!context) return originalRequestAnimationFrame(callback);
 
         let id = 0;
+        const measured = wrapMeasured(context.pluginName, "animation frame", callback);
         const wrapped = (timestamp: DOMHighResTimeStamp) => {
             forgetResource(frameOwners, id, "animationFrames");
-            return runMeasured(context.pluginName, "animation frame", () => callback(timestamp));
+            return measured(timestamp);
         };
 
         rememberSourceSnippet(context.pluginName, "animation frame", "requestAnimationFrame callback", callback);
-        id = originalRequestAnimationFrame!(wrapped);
+        id = originalRequestAnimationFrame(wrapped);
         rememberResource(frameOwners, id, context.pluginName, "animationFrames");
         return id;
     };
 
     window.cancelAnimationFrame = id => {
         forgetResource(frameOwners, id, "animationFrames");
-        return originalCancelAnimationFrame!(id);
+        return originalCancelAnimationFrame(id);
     };
 
     EventTarget.prototype.addEventListener = function (type, listener, options) {
         const context = currentContext();
         const optionObject = typeof options === "object" ? options : undefined;
 
-        if (context && listener && !optionObject?.signal?.aborted) {
+        if (context && listener && !probeListeners.signal.aborted && !optionObject?.signal?.aborted) {
             if (optionObject?.once) {
                 rememberSourceSnippet(context.pluginName, `event listener ${type}`, `event listener ${type}`, getListenerSource(listener));
             } else {
-                rememberListener(this, type, listener, context.pluginName, options);
-                if (optionObject?.signal) {
+                const owner = rememberListener(this, type, listener, context.pluginName, options);
+                if (owner && optionObject?.signal) {
                     const target = this;
-                    originalAddEventListener!.call(optionObject.signal, "abort", () => forgetListener(target, type, listener, options), { once: true });
+                    const signal = AbortSignal.any([optionObject.signal, probeListeners.signal]);
+                    const handleAbort = () => {
+                        if (context.session === profilingSession) forgetListener(target, type, listener, options);
+                    };
+                    owner.cleanup = () => originalRemoveEventListener.call(signal, "abort", handleAbort);
+                    originalAddEventListener.call(signal, "abort", handleAbort, { once: true });
                 }
             }
         }
-        return originalAddEventListener!.call(this, type, listener, options);
+        return originalAddEventListener.call(this, type, listener, options);
     };
 
     EventTarget.prototype.removeEventListener = function (type, listener, options) {
         if (listener) forgetListener(this, type, listener, options);
-        return originalRemoveEventListener!.call(this, type, listener, options);
+        return originalRemoveEventListener.call(this, type, listener, options);
     };
-}
 
-function restoreGlobalProbes() {
-    if (!originalSetTimeout) return;
-
-    window.setTimeout = originalSetTimeout;
-    window.clearTimeout = originalClearTimeout!;
-    window.setInterval = originalSetInterval!;
-    window.clearInterval = originalClearInterval!;
-    window.requestAnimationFrame = originalRequestAnimationFrame!;
-    window.cancelAnimationFrame = originalCancelAnimationFrame!;
-    EventTarget.prototype.addEventListener = originalAddEventListener!;
-    EventTarget.prototype.removeEventListener = originalRemoveEventListener!;
-
-    originalSetTimeout = undefined;
-    originalClearTimeout = undefined;
-    originalSetInterval = undefined;
-    originalClearInterval = undefined;
-    originalRequestAnimationFrame = undefined;
-    originalCancelAnimationFrame = undefined;
-    originalAddEventListener = undefined;
-    originalRemoveEventListener = undefined;
+    restoreGlobalProbes = () => {
+        window.setTimeout = originalSetTimeout;
+        window.clearTimeout = originalClearTimeout;
+        window.setInterval = originalSetInterval;
+        window.clearInterval = originalClearInterval;
+        window.requestAnimationFrame = originalRequestAnimationFrame;
+        window.cancelAnimationFrame = originalCancelAnimationFrame;
+        EventTarget.prototype.addEventListener = originalAddEventListener;
+        EventTarget.prototype.removeEventListener = originalRemoveEventListener;
+        probeListeners.abort();
+    };
 }
 
 function rebuildResourceCounters() {
@@ -908,7 +970,7 @@ function buildRows(showDisabled: boolean, showApiPlugins: boolean, sortBy: SortB
 }
 
 export function getMemoryRecommendations(limit: number) {
-    if (!pluginStarted) return [];
+    if (!profilingSession) return [];
 
     return buildRows(false, false, "memory")
         .filter(row => row.name !== PLUGIN_NAME && getHeapGrowth(row) > 0)
@@ -1152,17 +1214,24 @@ function getRecommendation(row: DiagnosticsRow, reasons: ImpactReason[]) {
 }
 
 function getRelevantSnippets(row: DiagnosticsRow) {
-    const snippets = sourceSnippets.get(row.name) ?? [];
-
-    return [...snippets]
+    const plugin = plugins[row.name];
+    const snippets = [...(sourceSnippets.get(row.name) ?? []), ...(plugin ? getPatchSnippets(plugin) : [])]
         .sort((a, b) => {
+            if (a.surface === b.surface) return 0;
             if (a.surface === row.hotSurface) return -1;
             if (b.surface === row.hotSurface) return 1;
             if (a.surface === "patch") return -1;
             if (b.surface === "patch") return 1;
             return a.surface.localeCompare(b.surface);
-        })
-        .slice(0, 6);
+        });
+    const relevant: SourceSnippet[] = [];
+    for (const snippet of snippets) {
+        const { code } = snippet;
+        if (!code || code.includes("[native code]") || relevant.some(other => other.surface === snippet.surface && other.code === code)) continue;
+        relevant.push(snippet);
+        if (relevant.length === 6) break;
+    }
+    return relevant;
 }
 
 function buildImpactAnalysis(rows: DiagnosticsRow[]) {
@@ -1178,8 +1247,7 @@ function buildImpactAnalysis(rows: DiagnosticsRow[]) {
                 reasons,
                 recommendation: recommendation.text,
                 shouldDisable: recommendation.shouldDisable,
-                summary: strongestReason,
-                snippets: getRelevantSnippets(row)
+                summary: strongestReason
             };
         })
         .sort((a, b) => b.row.impact - a.row.impact);
@@ -1195,7 +1263,7 @@ function getLagNotificationCandidates() {
 }
 
 function maybeSendLagNotification() {
-    if (!settings.store.lagNotifications) return;
+    if (!settings.store.lagNotifications || lagNotificationPending) return;
     if (isGhostClientActive()) return;
     if (Date.now() - startedAt < LAG_NOTIFICATION_MIN_COLLECTION_MS) return;
 
@@ -1209,11 +1277,15 @@ function maybeSendLagNotification() {
     const signalText = signal ? `${signal.label}: ${signal.value}.` : `Impact: ${candidate.row.impact.toFixed(0)}.`;
 
     lagNotificationTimes.set(candidate.row.name, now);
+    lagNotificationPending = true;
     void showNotification({
         title: "Client Diagnostics",
         body: `${candidate.row.name} may be making Discord lag. ${signalText} Open Client Diagnostics to review it.`,
-        permanent: true,
-        onClick: openClientDiagnosticsSettings
+        onClick: openClientDiagnosticsSettings,
+        onClose: () => { lagNotificationPending = false; }
+    }).catch(error => {
+        lagNotificationPending = false;
+        logger.error("Could not show the lag notification.", error);
     });
 }
 
@@ -1232,17 +1304,65 @@ function stopLagNotifications() {
 }
 
 function syncLagNotifications() {
-    if (pluginStarted && settings.store.lagNotifications) startLagNotifications();
+    if (profilingSession && settings.store.lagNotifications) startLagNotifications();
     else stopLagNotifications();
 }
 
 function syncResourceMonitor() {
     stopResourceMonitor();
-    if (IS_WEB || !pluginStarted || !settings.store.autoRestart) return;
+    if (IS_WEB || !profilingSession || !settings.store.autoRestart) return;
 
     startResourceMonitor(() => settings.store, (timestamp: number) => {
         settings.store.lastResourceRestartAt = timestamp;
     });
+}
+
+function stopProfiling() {
+    if (!profilingSession) return;
+
+    profilingSession = undefined;
+    stopLagNotifications();
+    stopResourceMonitor();
+    stopHealth();
+    restoreGlobalProbes?.();
+    restoreGlobalProbes = undefined;
+    stats.clear();
+    intervalOwners.clear();
+    timeoutOwners.clear();
+    frameOwners.clear();
+    listenerOwners = new WeakMap();
+    listenerCountByPlugin.clear();
+    sourceSnippets.clear();
+}
+
+function syncProfiling() {
+    window.clearTimeout(resumeTimer);
+    resumeTimer = undefined;
+    if (!pluginStarted) {
+        stopProfiling();
+        return;
+    }
+
+    const { profilingEnabled, pausedUntil = 0 } = settings.store;
+    const remaining = pausedUntil - Date.now();
+    if (profilingEnabled && remaining > 0) {
+        stopProfiling();
+        resumeTimer = window.setTimeout(syncProfiling, remaining);
+        return;
+    }
+
+    if (pausedUntil) settings.store.pausedUntil = 0;
+    if (!profilingEnabled) {
+        stopProfiling();
+    } else if (!profilingSession) {
+        startedAt = Date.now();
+        profilingSession = {};
+        for (const plugin of Object.values(plugins)) instrumentPlugin(plugin);
+        installGlobalProbes();
+        startHealth();
+        syncLagNotifications();
+        syncResourceMonitor();
+    }
 }
 
 function getReportRows() {
@@ -1255,8 +1375,9 @@ function copyReport() {
         "Client diagnostics",
         `Collected for ${formatMs(Date.now() - startedAt)}`,
         `Heap used: ${formatBytes(memory?.usedJSHeapSize)}`,
+        `Memory sampling interval: ${settings.store.memorySamplingMs} ms per plugin`,
         "",
-        "Plugin | Impact | CPU | Calls | Slow | Errors | Heap net | Resources | Hot surface",
+        "Plugin | Impact | CPU | Calls | Slow | Errors | Heap net | Heap samples | Resources | Hot surface",
         ...getReportRows().map(row => [
             row.name,
             row.impact.toFixed(0),
@@ -1265,6 +1386,7 @@ function copyReport() {
             formatNumber(row.slowCalls),
             formatNumber(row.errors),
             formatBytes(getHeapGrowth(row)),
+            formatNumber(row.memorySamples),
             formatNumber(row.resources),
             row.hotSurface
         ].join(" | "))
@@ -1315,6 +1437,7 @@ function copyPluginMonitorReport(selectedRow: DiagnosticsRow, rows: DiagnosticsR
         `Extra RAM | ${formatPercent(memory ? getPercent(getHeapGrowth(selectedRow), memory.usedJSHeapSize) : undefined)}`,
         `RAM share | ${formatPercent(getPercent(getHeapGrowth(selectedRow), totalHeapGrowth))}`,
         `Observed net heap | ${formatBytes(getHeapGrowth(selectedRow))}`,
+        `Memory samples | ${formatNumber(selectedRow.memorySamples)}`,
         `Errors | ${formatNumber(selectedRow.errors)}`,
         `Max call | ${formatMs(selectedRow.maxMs)}`,
         `Slow calls | ${formatNumber(selectedRow.slowCalls)}`,
@@ -1343,9 +1466,9 @@ function copyPluginMonitorReport(selectedRow: DiagnosticsRow, rows: DiagnosticsR
 function Metric({ label, value, detail }: { label: string; value: string; detail?: string; }) {
     return (
         <div className={cl("metric")}>
-            <Text size="xs" color="text-muted" weight="medium">{label}</Text>
-            <Text size="lg" weight="semibold" tabularNumbers>{value}</Text>
-            {detail && <Text size="xs" color="text-muted" lineClamp={1}>{detail}</Text>}
+            <BaseText size="xs" color="text-muted" weight="medium">{label}</BaseText>
+            <BaseText size="lg" weight="semibold" tabularNumbers>{value}</BaseText>
+            {detail && <BaseText size="xs" color="text-muted" lineClamp={1}>{detail}</BaseText>}
         </div>
     );
 }
@@ -1371,9 +1494,9 @@ function SearchControls({ query, onChange, resultCount, totalCount }: { query: s
                     </Button>
                 )}
             </div>
-            <Text className={cl("search-summary")} size="xs" color="text-muted">
+            <BaseText className={cl("search-summary")} size="xs" color="text-muted">
                 {resultCount === totalCount ? `${totalCount} ${resultLabel}` : `${resultCount} of ${totalCount} plugins`}
-            </Text>
+            </BaseText>
         </div>
     );
 }
@@ -1386,18 +1509,18 @@ function PluginRow({ row }: { row: DiagnosticsRow; }) {
     return (
         <div className={cl("row", "body")}>
             <div className={cl("plugin-cell")}>
-                <Text size="sm" weight="semibold" lineClamp={1}>{row.name}</Text>
-                <Text size="xs" color="text-muted" lineClamp={1}>{status}{row.api ? " API" : ""}{errorStatus}</Text>
+                <BaseText size="sm" weight="semibold" lineClamp={1}>{row.name}</BaseText>
+                <BaseText size="xs" color="text-muted" lineClamp={1}>{status}{row.api ? " API" : ""}{errorStatus}</BaseText>
             </div>
-            <Text className={cl("impact", impactClass)} size="sm" weight="semibold" tabularNumbers>{row.impact.toFixed(0)}</Text>
-            <Text size="sm" tabularNumbers>{formatMs(row.totalMs)}</Text>
-            <Text size="sm" tabularNumbers>{formatNumber(row.calls)}</Text>
-            <Text size="sm" tabularNumbers>{formatNumber(row.slowCalls)}</Text>
-            <Text size="sm" tabularNumbers>{formatBytes(getHeapGrowth(row))}</Text>
-            <Text size="sm" tabularNumbers>{formatNumber(row.resources)}</Text>
-            <Text size="sm" tabularNumbers>{formatNumber(row.listeners)}</Text>
-            <Text size="sm" lineClamp={1}>{row.hotSurface}</Text>
-            <Text size="sm" tabularNumbers>{formatMs(row.maxMs)}</Text>
+            <BaseText className={cl("impact", impactClass)} size="sm" weight="semibold" tabularNumbers>{row.impact.toFixed(0)}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatMs(row.totalMs)}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatNumber(row.calls)}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatNumber(row.slowCalls)}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatBytes(getHeapGrowth(row))}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatNumber(row.resources)}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatNumber(row.listeners)}</BaseText>
+            <BaseText size="sm" lineClamp={1}>{row.hotSurface}</BaseText>
+            <BaseText size="sm" tabularNumbers>{formatMs(row.maxMs)}</BaseText>
         </div>
     );
 }
@@ -1405,8 +1528,8 @@ function PluginRow({ row }: { row: DiagnosticsRow; }) {
 function ReasonPill({ reason }: { reason: ImpactReason; }) {
     return (
         <div className={cl("reason", reason.level)}>
-            <Text size="xs" weight="semibold">{reason.label}</Text>
-            <Text size="xs" tabularNumbers>{reason.value}</Text>
+            <BaseText size="xs" weight="semibold">{reason.label}</BaseText>
+            <BaseText size="xs" tabularNumbers>{reason.value}</BaseText>
         </div>
     );
 }
@@ -1417,17 +1540,17 @@ function SurfaceBreakdown({ row }: { row: DiagnosticsRow; }) {
         .slice(0, 6);
 
     if (surfaces.length === 0) {
-        return <Text size="sm" color="text-muted">No measured surface yet.</Text>;
+        return <BaseText size="sm" color="text-muted">No measured surface yet.</BaseText>;
     }
 
     return (
         <div className={cl("surface-list")}>
             {surfaces.map(([surface, stat]) => (
                 <div className={cl("surface-row")} key={surface}>
-                    <Text size="sm" weight="medium" lineClamp={1}>{surface}</Text>
-                    <Text size="sm" tabularNumbers>{formatMs(stat.totalMs)}</Text>
-                    <Text size="sm" tabularNumbers>{formatNumber(stat.calls)} calls</Text>
-                    <Text size="sm" tabularNumbers>{formatMs(stat.maxMs)} max</Text>
+                    <BaseText size="sm" weight="medium" lineClamp={1}>{surface}</BaseText>
+                    <BaseText size="sm" tabularNumbers>{formatMs(stat.totalMs)}</BaseText>
+                    <BaseText size="sm" tabularNumbers>{formatNumber(stat.calls)} calls</BaseText>
+                    <BaseText size="sm" tabularNumbers>{formatMs(stat.maxMs)} max</BaseText>
                 </div>
             ))}
         </div>
@@ -1435,21 +1558,22 @@ function SurfaceBreakdown({ row }: { row: DiagnosticsRow; }) {
 }
 
 function SnippetList({ item }: { item: ImpactAnalysisItem; }) {
-    if (item.snippets.length === 0) {
+    const snippets = getRelevantSnippets(item.row);
+    if (snippets.length === 0) {
         return (
-            <Text size="sm" color="text-muted">
+            <BaseText size="sm" color="text-muted">
                 No snippet is available. This happens when the cost comes from code already patched into Discord or from functions that cannot be inspected at runtime.
-            </Text>
+            </BaseText>
         );
     }
 
     return (
         <div className={cl("snippet-list")}>
-            {item.snippets.map((snippet, index) => (
+            {snippets.map((snippet, index) => (
                 <div className={cl("snippet")} key={`${snippet.surface}-${index}`}>
                     <div className={cl("snippet-title")}>
-                        <Text size="sm" weight="semibold">{snippet.label}</Text>
-                        <Text size="xs" color="text-muted">{snippet.surface}</Text>
+                        <BaseText size="sm" weight="semibold">{snippet.label}</BaseText>
+                        <BaseText size="xs" color="text-muted">{snippet.surface}</BaseText>
                     </div>
                     <div className={cl("snippet-code")}>
                         <CodeBlock content={snippet.code} lang="tsx" />
@@ -1473,24 +1597,24 @@ function ImpactDetails({ item }: { item: ImpactAnalysisItem; }) {
             </div>
 
             <div className={cl("detail-section")}>
-                <Text size="md" weight="semibold">Why it matters</Text>
+                <BaseText size="md" weight="semibold">Why it matters</BaseText>
                 <div className={cl("reason-list")}>
                     {item.reasons.map(reason => (
                         <div className={cl("reason-line")} key={`${reason.label}-${reason.value}`}>
                             <ReasonPill reason={reason} />
-                            <Text size="sm">{reason.description}</Text>
+                            <BaseText size="sm">{reason.description}</BaseText>
                         </div>
                     ))}
                 </div>
             </div>
 
             <div className={cl("detail-section")}>
-                <Text size="md" weight="semibold">Most expensive surfaces</Text>
+                <BaseText size="md" weight="semibold">Most expensive surfaces</BaseText>
                 <SurfaceBreakdown row={row} />
             </div>
 
             <div className={cl("detail-section")}>
-                <Text size="md" weight="semibold">Related code</Text>
+                <BaseText size="md" weight="semibold">Related code</BaseText>
                 <SnippetList item={item} />
             </div>
         </div>
@@ -1505,11 +1629,11 @@ function ImpactAnalysisCard({ item, selected, onSelect }: { item: ImpactAnalysis
         <div className={cl("analysis-card", selected && "selected")}>
             <div className={cl("analysis-card-head")}>
                 <div className={cl("analysis-title")}>
-                    <Text size="md" weight="semibold" lineClamp={1}>{row.name}</Text>
-                    <Text size="sm" color="text-muted" lineClamp={2}>{item.summary}</Text>
+                    <BaseText size="md" weight="semibold" lineClamp={1}>{row.name}</BaseText>
+                    <BaseText size="sm" color="text-muted" lineClamp={2}>{item.summary}</BaseText>
                 </div>
                 <div className={cl("analysis-side")}>
-                    <Text className={cl("impact", impactClass)} size="sm" weight="semibold" tabularNumbers>{row.impact.toFixed(0)}</Text>
+                    <BaseText className={cl("impact", impactClass)} size="sm" weight="semibold" tabularNumbers>{row.impact.toFixed(0)}</BaseText>
                     <Button variant={selected ? "primary" : "secondary"} size="small" onClick={onSelect}>
                         {selected ? "Hide" : "Details"}
                     </Button>
@@ -1517,9 +1641,9 @@ function ImpactAnalysisCard({ item, selected, onSelect }: { item: ImpactAnalysis
             </div>
 
             <div className={cl("analysis-meta")}>
-                <Text size="sm" color={item.shouldDisable ? "text-feedback-warning" : "text-muted"}>
+                <BaseText size="sm" color={item.shouldDisable ? "text-feedback-warning" : "text-muted"}>
                     {item.recommendation}
-                </Text>
+                </BaseText>
                 <div className={cl("reason-list", "compact")}>
                     {item.reasons.slice(0, 4).map(reason => <ReasonPill key={`${reason.label}-${reason.value}`} reason={reason} />)}
                 </div>
@@ -1534,7 +1658,8 @@ function ImpactAnalysisPage() {
     const { refreshMs } = settings.use(REFRESH_SETTING_KEYS);
     const [query, setQuery] = useState("");
     const [selectedPlugin, setSelectedPlugin] = useState<string | undefined>();
-    const elapsed = useFixedTimer({ interval: refreshMs });
+    const initialTime = React.useMemo(Date.now, [refreshMs]);
+    const elapsed = useFixedTimer({ interval: refreshMs, initialTime });
     const items = React.useMemo(
         () => buildImpactAnalysis(buildRows(false, false, "impact")),
         [elapsed]
@@ -1553,10 +1678,10 @@ function ImpactAnalysisPage() {
         <div className={cl("page")}>
             <div className={cl("toolbar")}>
                 <div>
-                    <Text tag="h2" size="xl" weight="semibold">Impact analysis</Text>
-                    <Text size="sm" color="text-muted">
+                    <BaseText tag="h2" size="xl" weight="semibold">Impact analysis</BaseText>
+                    <BaseText size="sm" color="text-muted">
                         This page interprets the metrics and flags plugins that may make TrashCord lag.
-                    </Text>
+                    </BaseText>
                 </div>
                 <div className={cl("actions")}>
                     <Button variant="secondary" onClick={copyImpactAnalysisReport} disabled={items.length === 0}>
@@ -1582,13 +1707,13 @@ function ImpactAnalysisPage() {
 
             {items.length === 0 ? (
                 <div className={cl("empty")}>
-                    <Text size="md" weight="semibold">No suspicious plugins yet.</Text>
-                    <Text size="sm" color="text-muted">Use the client for a few minutes, then come back here to see collected samples.</Text>
+                    <BaseText size="md" weight="semibold">No suspicious plugins yet.</BaseText>
+                    <BaseText size="sm" color="text-muted">Use the client for a few minutes, then come back here to see collected samples.</BaseText>
                 </div>
             ) : filteredItems.length === 0 ? (
                 <div className={cl("empty")}>
-                    <Text size="md" weight="semibold">No plugin matches that search.</Text>
-                    <Text size="sm" color="text-muted">Try another plugin name or clear the search field.</Text>
+                    <BaseText size="md" weight="semibold">No plugin matches that search.</BaseText>
+                    <BaseText size="sm" color="text-muted">Try another plugin name or clear the search field.</BaseText>
                 </div>
             ) : (
                 <div className={cl("analysis-list")}>
@@ -1610,7 +1735,8 @@ function PluginMonitorPage() {
     const { showDisabled, showApiPlugins, refreshMs } = settings.use(MONITOR_SETTING_KEYS);
     const [query, setQuery] = useState("");
     const [selectedPlugin, setSelectedPlugin] = useState<string | undefined>();
-    const elapsed = useFixedTimer({ interval: refreshMs });
+    const initialTime = React.useMemo(Date.now, [refreshMs]);
+    const elapsed = useFixedTimer({ interval: refreshMs, initialTime });
     const memory = getMemory();
     const rows = React.useMemo(
         () => buildRows(showDisabled, showApiPlugins, "impact"),
@@ -1635,10 +1761,10 @@ function PluginMonitorPage() {
         <div className={cl("page")}>
             <div className={cl("toolbar")}>
                 <div>
-                    <Text tag="h2" size="xl" weight="semibold">Plugin monitor</Text>
-                    <Text size="sm" color="text-muted">
+                    <BaseText tag="h2" size="xl" weight="semibold">Plugin monitor</BaseText>
+                    <BaseText size="sm" color="text-muted">
                         Search a plugin and compare its measured CPU and RAM contribution.
-                    </Text>
+                    </BaseText>
                 </div>
                 <div className={cl("actions")}>
                     <Button variant="secondary" onClick={() => selectedRow && copyPluginMonitorReport(selectedRow, rows)} disabled={!selectedRow}>
@@ -1658,14 +1784,14 @@ function PluginMonitorPage() {
             <div className={cl("monitor-layout")}>
                 <div className={cl("monitor-results")}>
                     {filteredRows.length === 0 ? (
-                        <Text size="sm" color="text-muted">No plugin matches that search.</Text>
+                        <BaseText size="sm" color="text-muted">No plugin matches that search.</BaseText>
                     ) : filteredRows.map(row => (
                         <div className={cl("monitor-result", selectedRow?.name === row.name && "selected")} key={row.name}>
                             <div className={cl("plugin-cell")}>
-                                <Text size="sm" weight="semibold" lineClamp={1}>{row.name}</Text>
-                                <Text size="xs" color="text-muted" lineClamp={1}>{row.enabled ? "Enabled" : "Disabled"}{row.api ? " API" : ""}</Text>
+                                <BaseText size="sm" weight="semibold" lineClamp={1}>{row.name}</BaseText>
+                                <BaseText size="xs" color="text-muted" lineClamp={1}>{row.enabled ? "Enabled" : "Disabled"}{row.api ? " API" : ""}</BaseText>
                             </div>
-                            <Text size="sm" tabularNumbers>{formatPercent(getPercent(row.totalMs, totalCpu))}</Text>
+                            <BaseText size="sm" tabularNumbers>{formatPercent(getPercent(row.totalMs, totalCpu))}</BaseText>
                             <Button variant={selectedRow?.name === row.name ? "primary" : "secondary"} size="small" onClick={() => setSelectedPlugin(row.name)}>
                                 View
                             </Button>
@@ -1677,16 +1803,16 @@ function PluginMonitorPage() {
                     <div className={cl("monitor-panel")}>
                         <div className={cl("monitor-panel-head")}>
                             <div className={cl("analysis-title")}>
-                                <Text size="lg" weight="semibold" lineClamp={1}>{selectedRow.name}</Text>
-                                <Text size="sm" color="text-muted" lineClamp={2}>
+                                <BaseText size="lg" weight="semibold" lineClamp={1}>{selectedRow.name}</BaseText>
+                                <BaseText size="sm" color="text-muted" lineClamp={2}>
                                     {selectedRow.calls > 0
                                         ? `Measured through ${formatNumber(selectedRow.calls)} callbacks.`
                                         : selectedRow.resources > 0
                                             ? `${formatNumber(selectedRow.resources)} active resources remain after reset.`
                                             : "No measured callbacks yet."}
-                                </Text>
+                                </BaseText>
                             </div>
-                            <Text className={cl("impact", getImpactClass(selectedRow.impact))} size="sm" weight="semibold" tabularNumbers>{selectedRow.impact.toFixed(0)}</Text>
+                            <BaseText className={cl("impact", getImpactClass(selectedRow.impact))} size="sm" weight="semibold" tabularNumbers>{selectedRow.impact.toFixed(0)}</BaseText>
                         </div>
 
                         <div className={cl("metrics")}>
@@ -1704,15 +1830,15 @@ function PluginMonitorPage() {
                         </div>
 
                         <div className={cl("detail-section")}>
-                            <Text size="md" weight="semibold">Signals</Text>
+                            <BaseText size="md" weight="semibold">Signals</BaseText>
                             {reasons.length === 0 ? (
-                                <Text size="sm" color="text-muted">No risk signal for this plugin yet.</Text>
+                                <BaseText size="sm" color="text-muted">No risk signal for this plugin yet.</BaseText>
                             ) : (
                                 <div className={cl("reason-list")}>
                                     {reasons.map(reason => (
                                         <div className={cl("reason-line")} key={`${reason.label}-${reason.value}`}>
                                             <ReasonPill reason={reason} />
-                                            <Text size="sm">{reason.description}</Text>
+                                            <BaseText size="sm">{reason.description}</BaseText>
                                         </div>
                                     ))}
                                 </div>
@@ -1720,14 +1846,14 @@ function PluginMonitorPage() {
                         </div>
 
                         <div className={cl("detail-section")}>
-                            <Text size="md" weight="semibold">Most expensive surfaces</Text>
+                            <BaseText size="md" weight="semibold">Most expensive surfaces</BaseText>
                             <SurfaceBreakdown row={selectedRow} />
                         </div>
                     </div>
                 ) : (
                     <div className={cl("empty")}>
-                        <Text size="md" weight="semibold">No plugin selected.</Text>
-                        <Text size="sm" color="text-muted">Search for a plugin name, then pick one from the results.</Text>
+                        <BaseText size="md" weight="semibold">No plugin selected.</BaseText>
+                        <BaseText size="sm" color="text-muted">Search for a plugin name, then pick one from the results.</BaseText>
                     </div>
                 )}
             </div>
@@ -1738,7 +1864,8 @@ function PluginMonitorPage() {
 function DiagnosticsPage() {
     const { sortBy, showDisabled, showApiPlugins, refreshMs } = settings.use(SETTINGS_KEYS);
     const [query, setQuery] = useState("");
-    const elapsed = useFixedTimer({ interval: refreshMs });
+    const initialTime = React.useMemo(Date.now, [refreshMs]);
+    const elapsed = useFixedTimer({ interval: refreshMs, initialTime });
     const memory = getMemory();
     const rows = React.useMemo(
         () => buildRows(showDisabled, showApiPlugins, sortBy as SortBy),
@@ -1759,10 +1886,10 @@ function DiagnosticsPage() {
         <div className={cl("page")}>
             <div className={cl("toolbar")}>
                 <div>
-                    <Text tag="h2" size="xl" weight="semibold">Client diagnostics</Text>
-                    <Text size="sm" color="text-muted">
+                    <BaseText tag="h2" size="xl" weight="semibold">Client diagnostics</BaseText>
+                    <BaseText size="sm" color="text-muted">
                         CPU is measured as JavaScript callback time. Memory uses Chromium heap deltas when available.
-                    </Text>
+                    </BaseText>
                 </div>
                 <div className={cl("actions")}>
                     <Button variant="secondary" onClick={copyReport}>
@@ -1792,23 +1919,23 @@ function DiagnosticsPage() {
 
             <div className={cl("table")}>
                 <div className={cl("row", "head")}>
-                    <Text size="xs" weight="semibold">Plugin</Text>
-                    <Text size="xs" weight="semibold">Impact</Text>
-                    <Text size="xs" weight="semibold">CPU</Text>
-                    <Text size="xs" weight="semibold">Calls</Text>
-                    <Text size="xs" weight="semibold">Slow</Text>
-                    <Text size="xs" weight="semibold">Heap net</Text>
-                    <Text size="xs" weight="semibold">Resources</Text>
-                    <Text size="xs" weight="semibold">Listeners</Text>
-                    <Text size="xs" weight="semibold">Hot surface</Text>
-                    <Text size="xs" weight="semibold">Max</Text>
+                    <BaseText size="xs" weight="semibold">Plugin</BaseText>
+                    <BaseText size="xs" weight="semibold">Impact</BaseText>
+                    <BaseText size="xs" weight="semibold">CPU</BaseText>
+                    <BaseText size="xs" weight="semibold">Calls</BaseText>
+                    <BaseText size="xs" weight="semibold">Slow</BaseText>
+                    <BaseText size="xs" weight="semibold">Heap net</BaseText>
+                    <BaseText size="xs" weight="semibold">Resources</BaseText>
+                    <BaseText size="xs" weight="semibold">Listeners</BaseText>
+                    <BaseText size="xs" weight="semibold">Hot surface</BaseText>
+                    <BaseText size="xs" weight="semibold">Max</BaseText>
                 </div>
                 {filteredRows.map(row => <PluginRow key={row.name} row={row} />)}
             </div>
             {filteredRows.length === 0 && (
                 <div className={cl("empty")}>
-                    <Text size="md" weight="semibold">No plugin matches that search.</Text>
-                    <Text size="sm" color="text-muted">Try another plugin name or clear the search field.</Text>
+                    <BaseText size="md" weight="semibold">No plugin matches that search.</BaseText>
+                    <BaseText size="sm" color="text-muted">Try another plugin name or clear the search field.</BaseText>
                 </div>
             )}
         </div>
@@ -1820,62 +1947,94 @@ function GuidePage() {
         <div className={cl("page")}>
             <div className={cl("toolbar")}>
                 <div>
-                    <Text tag="h2" size="xl" weight="semibold">Guide</Text>
-                    <Text size="sm" color="text-muted">
+                    <BaseText tag="h2" size="xl" weight="semibold">Guide</BaseText>
+                    <BaseText size="sm" color="text-muted">
                         This page explains what Client Diagnostics measures and how to read the numbers without knowing the code.
-                    </Text>
+                    </BaseText>
                 </div>
             </div>
 
             <div className={cl("guide-section")}>
-                <Text size="md" weight="semibold">What it is for</Text>
-                <Text size="sm" color="text-muted">
+                <BaseText size="md" weight="semibold">What it is for</BaseText>
+                <BaseText size="sm" color="text-muted">
                     Client Diagnostics helps find plugins that may cause lag, freezes, or extra memory usage. It measures time spent inside plugin functions, JavaScript memory growth, and resources that remain active.
-                </Text>
-                <Text size="sm" color="text-muted">
+                </BaseText>
+                <BaseText size="sm" color="text-muted">
                     The numbers are samples collected while you use TrashCord. If a plugin is not used during collection, it may look light even if it does more work in other situations.
-                </Text>
+                </BaseText>
             </div>
 
             <div className={cl("guide-section")}>
-                <Text size="md" weight="semibold">What the columns mean</Text>
+                <BaseText size="md" weight="semibold">What the columns mean</BaseText>
                 <div className={cl("guide-grid")}>
                     {GUIDE_ITEMS.map(item => (
                         <div className={cl("guide-item")} key={item.label}>
-                            <Text size="sm" weight="semibold">{item.label}</Text>
-                            <Text size="sm" color="text-muted">{item.description}</Text>
+                            <BaseText size="sm" weight="semibold">{item.label}</BaseText>
+                            <BaseText size="sm" color="text-muted">{item.description}</BaseText>
                         </div>
                     ))}
                 </div>
             </div>
 
             <div className={cl("guide-section")}>
-                <Text size="md" weight="semibold">Monitor percentages</Text>
+                <BaseText size="md" weight="semibold">Monitor percentages</BaseText>
                 <div className={cl("guide-grid")}>
                     {MONITOR_GUIDE_ITEMS.map(item => (
                         <div className={cl("guide-item")} key={item.label}>
-                            <Text size="sm" weight="semibold">{item.label}</Text>
-                            <Text size="sm" color="text-muted">{item.description}</Text>
+                            <BaseText size="sm" weight="semibold">{item.label}</BaseText>
+                            <BaseText size="sm" color="text-muted">{item.description}</BaseText>
                         </div>
                     ))}
                 </div>
             </div>
 
             <div className={cl("guide-section")}>
-                <Text size="md" weight="semibold">Measurement limits</Text>
-                <Text size="sm" color="text-muted">
+                <BaseText size="md" weight="semibold">Measurement limits</BaseText>
+                <BaseText size="sm" color="text-muted">
                     CPU and RAM are not per-plugin values read directly from the operating system. The plugin estimates cost by observing JavaScript work, Chromium heap data, and resources created during plugin callbacks.
-                </Text>
-                <Text size="sm" color="text-muted">
+                </BaseText>
+                <BaseText size="sm" color="text-muted">
                     Impact uses per-minute rates so a lightweight plugin does not become suspicious only because Discord stayed open for a long time. Async wait time is reported separately and does not count as CPU.
-                </Text>
+                </BaseText>
             </div>
         </div>
     );
 }
 
+function setProfilingPause(minutes: number) {
+    settings.store.pausedUntil = minutes > 0 ? Date.now() + minutes * 60_000 : 0;
+    syncProfiling();
+}
+
+function ProfilingPauseControls() {
+    const { profilingEnabled, pausedUntil } = settings.use(PROFILING_KEYS);
+    if (!profilingEnabled) return null;
+
+    return (
+        <Flex gap="8px" flexWrap="wrap" alignItems="center">
+            {pausedUntil ? (
+                <>
+                    <BaseText size="sm" color="text-muted">Paused until {new Date(pausedUntil).toLocaleString()}.</BaseText>
+                    <Button variant="secondary" onClick={() => setProfilingPause(0)}>Resume now</Button>
+                </>
+            ) : (
+                <>
+                    <BaseText size="sm" color="text-muted">Pausing ends the current profiling session.</BaseText>
+                    {[15, 30, 60].map(minutes => (
+                        <Button key={minutes} variant="secondary" onClick={() => setProfilingPause(minutes)}>
+                            Pause for {minutes} min
+                        </Button>
+                    ))}
+                </>
+            )}
+        </Flex>
+    );
+}
+
 function ClientDiagnosticsPage() {
     const [tab, setTab] = useState<ClientDiagnosticsTab>("diagnostics");
+    const { profilingEnabled, pausedUntil } = settings.use(PROFILING_KEYS);
+    const collecting = profilingEnabled && !pausedUntil;
 
     return (
         <div className={cl("root")}>
@@ -1891,13 +2050,31 @@ function ClientDiagnosticsPage() {
                 <TabBar.Item id="monitor">Plugin monitor</TabBar.Item>
                 <TabBar.Item id="health">Client health</TabBar.Item>
                 <TabBar.Item id="guide">Guide</TabBar.Item>
+                <TabBar.Item id="settings">Settings</TabBar.Item>
             </TabBar>
 
-            {tab === "diagnostics" && <DiagnosticsPage />}
-            {tab === "analysis" && <ImpactAnalysisPage />}
-            {tab === "monitor" && <PluginMonitorPage />}
-            {tab === "health" && <ClientHealthPage />}
+            {collecting && tab === "diagnostics" && <DiagnosticsPage />}
+            {collecting && tab === "analysis" && <ImpactAnalysisPage />}
+            {collecting && tab === "monitor" && <PluginMonitorPage />}
+            {collecting && tab === "health" && <ClientHealthPage />}
             {tab === "guide" && <GuidePage />}
+            {tab === "settings" && (
+                <div className={cl("page")}>
+                    <FormSwitch
+                        title={settings.def.profilingEnabled.displayName}
+                        description={settings.def.profilingEnabled.description}
+                        value={profilingEnabled}
+                        onChange={value => settings.store.profilingEnabled = value}
+                    />
+                    <ProfilingPauseControls />
+                </div>
+            )}
+            {!collecting && tab !== "guide" && tab !== "settings" && (
+                <div className={cl("empty")}>
+                    <BaseText size="md" weight="semibold">{pausedUntil ? "Diagnostic collection is paused." : "Diagnostic collection is off."}</BaseText>
+                    <Button variant="secondary" onClick={() => setTab("settings")}>Collection settings</Button>
+                </div>
+            )}
         </div>
     );
 }
@@ -1917,13 +2094,8 @@ export default definePlugin({
     settings,
     start() {
         try {
-            startedAt = Date.now();
-            startHealth();
-            installGlobalProbes();
-            for (const plugin of Object.values(plugins)) instrumentPlugin(plugin);
             pluginStarted = true;
-            syncLagNotifications();
-            syncResourceMonitor();
+            syncProfiling();
             if (!SettingsPlugin.customEntries.some(entry => entry.key === ENTRY_KEY)) {
                 SettingsPlugin.customEntries.push({
                     key: ENTRY_KEY,
@@ -1938,12 +2110,9 @@ export default definePlugin({
     },
 
     stop() {
-        stopResourceMonitor();
-        stopHealth();
         try {
             pluginStarted = false;
-            syncLagNotifications();
-            restoreGlobalProbes();
+            syncProfiling();
             removeFromArray(SettingsPlugin.customEntries, entry => entry.key === ENTRY_KEY);
         } catch (error) {
             logger.error("Failed to stop client diagnostics.", error);

@@ -1,4 +1,8 @@
-/* Styles for NoDMWhileStreaming plugin */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
 /* Hide the entire row container of DM/Group items when streaming is active */
 .no-dm-while-streaming-active [class*="privateChannels_"] [class*="channel_"]:has(a[href^="/channels/@me/"]:not([href="/channels/@me"]):not([href="/channels/@me/message-requests"]):not([href="/channels/@me/store"]):not([href^="/channels/@me/ai"])),

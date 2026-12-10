@@ -1,4 +1,8 @@
-/* User Profile */
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 .vc-user-notes-profile-container {
     height: 50px;
     display: grid;

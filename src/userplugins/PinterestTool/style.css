@@ -1,10 +1,7 @@
 /*
- * Pinterest Tool - compact UI for TestCord's profile image picker.
- * Search/network logic remains derived from the GPL-3.0 PinterestSearch plugin.
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
- *
- * Colours come from the --pt-* variables set inline by getPinterestFullStyle()
- * (shared.ts), so every rule works in both the dark and the light appearance.
  */
 
 /* ------------------------------------------------------------------------ */

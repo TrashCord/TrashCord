@@ -4,10 +4,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { isTrustedSender } from "../DiscordHardened/nativeSecurity";
 import { createHash } from "crypto";
 import { app, BrowserWindow, type IpcMainInvokeEvent, nativeImage, session } from "electron";
-import TrashCordIcon from "file://../../../browser/icon.png?base64";
+import TrashCordIcon from "file://../../../browser/icons/icon-256.png?base64";
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { basename, dirname, join } from "path";
 
@@ -18,6 +17,17 @@ export type IconMode = "TrashCord" | "custom" | "original";
 export type IconResult = { success: true; preview: string; client: string; changed: number; failed: number; } | { success: false; error: string; };
 
 let pending: Promise<IconResult> = Promise.resolve({ success: false, error: "No icon has been applied." });
+
+function isTrustedSender(event: IpcMainInvokeEvent) {
+    try {
+        const frame = event.senderFrame;
+        if (!frame || event.sender.isDestroyed() || frame !== event.sender.mainFrame) return false;
+        const { protocol, hostname } = new URL(frame.url);
+        return protocol === "https:" && (hostname === "discord.com" || hostname.endsWith(".discord.com"));
+    } catch {
+        return false;
+    }
+}
 
 function isMode(value: unknown): value is IconMode {
     return value === "TrashCord" || value === "custom" || value === "original";
