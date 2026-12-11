@@ -1,10 +1,9 @@
-/*
- * TrashCord, a Discord client mod
- * Copyright (c) 2026 Vendicated and contributors
- * SPDX-License-Identifier: GPL-3.0-or-later
- */
-
 .vc-presence-lab-shell {
+    --pl-text: var(--text-normal, var(--text-default, currentColor));
+    --pl-muted: color-mix(in srgb, var(--pl-text) 72%, transparent);
+    --pl-border: color-mix(in srgb, var(--pl-text) 24%, transparent);
+    --pl-surface: color-mix(in srgb, var(--pl-text) 6%, transparent);
+    --pl-card: color-mix(in srgb, var(--pl-text) 10%, transparent);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -14,7 +13,6 @@
     min-width: 0;
     margin-top: 8px;
     overflow-wrap: anywhere;
-    container-type: inline-size;
 }
 
 .vc-presence-lab-shell > * {
@@ -27,7 +25,7 @@
     align-items: center;
     gap: 10px;
     padding: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--pl-border);
     border-radius: 10px;
     background: var(--background-secondary);
 }
@@ -46,7 +44,7 @@
 
 .vc-presence-lab-dashboard-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
     gap: 10px;
     margin-top: 0;
 }
@@ -63,7 +61,7 @@
 .vc-presence-lab-session-card,
 .vc-presence-lab-history-card,
 .vc-presence-lab-cadence-strip {
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--pl-border);
     border-radius: 14px;
     background: var(--background-secondary);
 }
@@ -102,10 +100,10 @@
     align-items: center;
     justify-content: center;
     padding: 6px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--pl-border);
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.035);
-    color: var(--text-muted);
+    background: var(--pl-surface);
+    color: var(--pl-muted);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
@@ -114,7 +112,7 @@
 
 .vc-presence-lab-hero-tag,
 .vc-presence-lab-cadence-badge {
-    color: #f2d39b;
+    color: var(--pl-text);
     border-color: rgba(226, 177, 90, 0.22);
     background: rgba(226, 177, 90, 0.08);
 }
@@ -162,10 +160,10 @@
     justify-content: center;
     width: 32px;
     height: 32px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--pl-border);
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.03);
-    color: var(--text-muted);
+    background: var(--pl-surface);
+    color: var(--pl-muted);
 }
 
 .vc-presence-lab-cadence-icon-shell.active {
@@ -195,7 +193,7 @@
     flex: 1;
     height: 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--pl-border);
 }
 
 .vc-presence-lab-cadence-track-fill {
@@ -231,15 +229,15 @@
 }
 
 .vc-presence-lab-metric-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
 }
 
 .vc-presence-lab-gauge-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
 }
 
 .vc-presence-lab-insight-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
 }
 
 .vc-presence-lab-metric-card,
@@ -250,9 +248,9 @@
 .vc-presence-lab-identity-card,
 .vc-presence-lab-session-entry,
 .vc-presence-lab-empty-card {
-    border: 1px solid rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--pl-border);
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-metric-card,
@@ -266,7 +264,7 @@
 .vc-presence-lab-metric-label,
 .vc-presence-lab-field-label,
 .vc-presence-lab-runtime-label {
-    color: var(--text-muted);
+    color: var(--pl-muted);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
@@ -287,7 +285,7 @@
 .vc-presence-lab-strip-copy,
 .vc-presence-lab-pair-subtitle,
 .vc-presence-lab-empty-inline-copy {
-    color: var(--text-muted);
+    color: var(--pl-muted);
 }
 
 .vc-presence-lab-gauge-card {
@@ -304,7 +302,7 @@
     height: 56px;
     border-radius: 999px;
     background:
-        conic-gradient(var(--presence-lab-gauge-accent) var(--presence-lab-gauge-value), rgba(255, 255, 255, 0.08) 0);
+        conic-gradient(var(--presence-lab-gauge-accent) var(--presence-lab-gauge-value), var(--pl-border) 0);
     padding: 8px;
 }
 
@@ -369,7 +367,7 @@
     min-height: 64px;
     padding: 10px 0;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-strip-fill {
@@ -380,7 +378,7 @@
 }
 
 .vc-presence-lab-strip-label {
-    color: var(--text-muted);
+    color: var(--pl-muted);
     font-size: 12px;
     font-weight: 600;
 }
@@ -400,9 +398,9 @@
     justify-content: space-between;
     gap: 12px;
     padding: 8px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--pl-border);
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-runtime-card,
@@ -421,7 +419,7 @@
 }
 
 .vc-presence-lab-runtime-stat-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
     margin-top: 10px;
 }
 
@@ -431,16 +429,16 @@
 }
 
 .vc-presence-lab-field-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     margin-top: 10px;
 }
 
 .vc-presence-lab-field-grid-three {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
 }
 
 .vc-presence-lab-field-grid-four {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 
 .vc-presence-lab-field {
@@ -457,9 +455,9 @@
 .vc-presence-lab-search-input {
     width: 100%;
     min-width: 0;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--pl-border);
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--pl-surface);
     color: var(--text-normal);
     font-size: 14px;
     outline: none;
@@ -478,12 +476,12 @@
 .vc-presence-lab-input:focus,
 .vc-presence-lab-search-input:focus {
     border-color: rgba(226, 177, 90, 0.45);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-input::placeholder,
 .vc-presence-lab-search-input::placeholder {
-    color: var(--text-muted);
+    color: var(--pl-muted);
 }
 
 .vc-presence-lab-toggle-row,
@@ -516,14 +514,14 @@
     align-items: center;
     gap: 10px;
     padding: 8px 10px;
-    border: 1px dashed rgba(255, 255, 255, 0.1);
+    border: 1px dashed var(--pl-border);
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.015);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-empty-inline-icon,
 .vc-presence-lab-empty-icon {
-    color: #f0c276;
+    color: var(--pl-text);
 }
 
 .vc-presence-lab-identity-list {
@@ -574,13 +572,13 @@
     gap: 10px;
     width: 100%;
     padding: 0 12px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--pl-border);
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--pl-surface);
 }
 
 .vc-presence-lab-search-icon {
-    color: var(--text-muted);
+    color: var(--pl-muted);
     flex-shrink: 0;
 }
 
@@ -621,7 +619,7 @@
 }
 
 .vc-presence-lab-session-arrow {
-    color: var(--text-muted);
+    color: var(--pl-muted);
     font-weight: 700;
 }
 
@@ -641,7 +639,7 @@
 .vc-presence-lab-session-entry-footer {
     margin-top: 10px;
     padding-top: 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    border-top: 1px solid var(--pl-border);
 }
 
 .vc-presence-lab-empty-card {
@@ -667,32 +665,9 @@
     flex-wrap: wrap;
 }
 
-@container (width >= 760px) {
-    .vc-presence-lab-dashboard-grid {
-        grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-        align-items: start;
-    }
-
-    .vc-presence-lab-field-grid-three,
-    .vc-presence-lab-runtime-stat-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-}
-
-@container (width >= 1000px) {
-    .vc-presence-lab-gauge-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
-
-    .vc-presence-lab-insight-grid {
-        grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-    }
-}
-
-@container (width <= 520px) {
-    .vc-presence-lab-metric-grid,
-    .vc-presence-lab-field-grid,
-    .vc-presence-lab-field-grid-four {
-        grid-template-columns: minmax(0, 1fr);
-    }
+.vc-presence-lab-shell *,
+.vc-presence-lab-shell *::before,
+.vc-presence-lab-shell *::after {
+    animation: none !important;
+    transition: none !important;
 }

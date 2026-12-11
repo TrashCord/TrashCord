@@ -52,6 +52,31 @@ type Option<T extends string> = {
     value: T;
 };
 
+function toStillUrl(url: string) {
+    return url
+        .replace(/\.gif(?=\?|$)/, ".webp")
+        .replace(/([?&])animated=true(&|$)/, (_, lead: string, tail: string) => tail ? lead : "")
+        .replace(/[?&]$/, "");
+}
+
+function HoverImage({ src, className }: { src: string; className?: string; }) {
+    const still = toStillUrl(src);
+
+    if (still === src) return <img className={className} src={src} alt="" loading="lazy" decoding="async" />;
+
+    return (
+        <img
+            className={className}
+            src={still}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onMouseEnter={event => { event.currentTarget.src = src; }}
+            onMouseLeave={event => { event.currentTarget.src = still; }}
+        />
+    );
+}
+
 function clampNumber(value: number, min: number, max: number) {
     return Math.min(max, Math.max(min, value));
 }
@@ -212,7 +237,7 @@ function IdentityRow({
 }) {
     return (
         <div className={cl("identity-row")}>
-            <img className={cl("identity-avatar")} src={avatarUrl} alt="" />
+            <HoverImage className={cl("identity-avatar")} src={avatarUrl} />
             <div className={cl("identity-copy")}>
                 <div className={cl("identity-title-row")}>
                     <Heading tag="h4" className={Margins.reset}>{label}</Heading>
@@ -632,9 +657,9 @@ function PresenceLabTab() {
                                                 <Card key={session.id} className={cl("session-entry")}>
                                                     <div className={cl("session-entry-top")}>
                                                         <div className={cl("session-entry-route")}>
-                                                            <img className={cl("session-avatar")} src={session.operatorAvatarUrl} alt="" />
+                                                            <HoverImage className={cl("session-avatar")} src={session.operatorAvatarUrl} />
                                                             <span className={cl("session-arrow")}>-&gt;</span>
-                                                            <img className={cl("session-avatar")} src={session.targetAvatarUrl} alt="" />
+                                                            <HoverImage className={cl("session-avatar")} src={session.targetAvatarUrl} />
                                                             <div>
                                                                 <Paragraph className={cl("session-title")}>{session.operatorLabel} -&gt; {session.targetLabel}</Paragraph>
                                                                 <Paragraph className={cl("session-context")}>{getGuildLabel(session.guildName, session.channelName)}</Paragraph>

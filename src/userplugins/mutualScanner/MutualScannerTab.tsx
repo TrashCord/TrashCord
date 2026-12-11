@@ -115,6 +115,31 @@ function buildRunQuery(run: MutualScannerRun) {
     ].join(" ").toLowerCase();
 }
 
+function toStillUrl(url: string) {
+    return url
+        .replace(/\.gif(?=\?|$)/, ".webp")
+        .replace(/([?&])animated=true(&|$)/, (_, lead: string, tail: string) => tail ? lead : "")
+        .replace(/[?&]$/, "");
+}
+
+function HoverImage({ src, className }: { src: string; className?: string; }) {
+    const still = toStillUrl(src);
+
+    if (still === src) return <img className={className} src={src} alt="" loading="lazy" decoding="async" />;
+
+    return (
+        <img
+            className={className}
+            src={still}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onMouseEnter={event => { event.currentTarget.src = src; }}
+            onMouseLeave={event => { event.currentTarget.src = still; }}
+        />
+    );
+}
+
 function ScanStatusBanner({
     progress,
     result,
@@ -197,7 +222,7 @@ const MatchRow = React.memo(function MatchRow({ match, compact = false }: { matc
                         void openUserProfile(match.userId).catch(() => showToast("Could not open that profile.", "critical"));
                     }}
                 >
-                    <img className={cl("avatar")} src={match.avatarUrl} alt="" loading="lazy" decoding="async" />
+                    <HoverImage className={cl("avatar")} src={match.avatarUrl} />
                     <div className={cl("grow")}>
                         <Heading tag="h4" className={`${Margins.reset} ${cl("ellipsis")}`}>{match.label}</Heading>
                         <Paragraph className={cl("muted", "ellipsis")}>{match.details}</Paragraph>
@@ -345,7 +370,7 @@ const GuildRow = React.memo(function GuildRow({
         <Card className={cl("guild-card")}>
             <div className={cl("guild-title")}>
                 {guild.iconUrl
-                    ? <img className={cl("icon")} src={guild.iconUrl} alt="" loading="lazy" decoding="async" />
+                    ? <HoverImage className={cl("icon")} src={guild.iconUrl} />
                     : <div className={cl("icon", "icon-fallback")}>{guild.label.slice(0, 1)}</div>}
                 <div className={cl("grow")}>
                     <Heading tag="h4" className={`${Margins.reset} ${cl("ellipsis")}`}>{guild.label}</Heading>
