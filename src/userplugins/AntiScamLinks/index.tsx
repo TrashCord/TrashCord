@@ -4,34 +4,54 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { openModal, ModalRoot, ModalHeader, ModalContent, ModalFooter, ModalCloseButton } from "@utils/modal";
-import definePlugin from "@utils/types";
 import { Button } from "@components/Button";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
+import { ModalCloseButton, ModalContent, ModalFooter, ModalHeader, ModalRoot, openModal } from "@utils/modal";
+import definePlugin from "@utils/types";
 import { React } from "@webpack/common";
 
 const SCAM_LIST_URL = "https://cdn.jsdelivr.net/gh/Discord-AntiScam/scam-links@main/list.txt";
 
-let scamDomains: Set<string> = new Set();
+let scamDomains = new Set<string>();
+let pending: AbortController | null = null;
 
-async function fetchScamList(): Promise<void> {
+async function loadScamList(): Promise<void> {
+    if (pending) return;
+    const controller = pending = new AbortController();
+
     try {
-        const res = await fetch(SCAM_LIST_URL);
+        const res = await fetch(SCAM_LIST_URL, { signal: controller.signal });
         if (!res.ok) return;
         const text = await res.text();
-        scamDomains = new Set(
-            text.split("\n")
-                .map(d => d.trim().toLowerCase())
-                .filter(Boolean)
-        );
-    } catch {}
+        if (controller.signal.aborted) return;
+
+        const domains = new Set<string>();
+        for (const line of text.split("\n")) {
+            const domain = line.trim().toLowerCase();
+            if (domain) domains.add(domain);
+        }
+        scamDomains = domains;
+    } catch {
+    } finally {
+        if (pending === controller) pending = null;
+    }
 }
 
-function ScamWarningModal({ url, onConfirm, onCancel, modalProps }: {
+/** Checks the host and every parent domain: a.b.evil.com, b.evil.com, evil.com. */
+function isScamHost(hostname: string): boolean {
+    let host = hostname.toLowerCase().replace(/\.+$/, "");
+
+    while (host.includes(".")) {
+        if (scamDomains.has(host)) return true;
+        host = host.slice(host.indexOf(".") + 1);
+    }
+    return false;
+}
+
+function ScamWarningModal({ url, onConfirm, modalProps }: {
     url: string;
     onConfirm: () => void;
-    onCancel: () => void;
     modalProps: any;
 }) {
     return (
@@ -40,7 +60,7 @@ function ScamWarningModal({ url, onConfirm, onCancel, modalProps }: {
                 <Heading tag="h2" style={{ color: "#ed4245", margin: 0 }}>
                     ⚠️ Scam Link Detected
                 </Heading>
-                <ModalCloseButton onClick={onCancel} />
+                <ModalCloseButton onClick={modalProps.onClose} />
             </ModalHeader>
             <ModalContent style={{ padding: "16px" }}>
                 <Paragraph style={{ marginBottom: 8 }}>
@@ -66,7 +86,7 @@ function ScamWarningModal({ url, onConfirm, onCancel, modalProps }: {
                 </Paragraph>
             </ModalContent>
             <ModalFooter style={{ gap: 8 }}>
-                <Button variant="secondary" onClick={onCancel}>
+                <Button variant="secondary" onClick={modalProps.onClose}>
                     Go Back (Safe)
                 </Button>
                 <Button variant="dangerPrimary" onClick={onConfirm}>
@@ -78,35 +98,38 @@ function ScamWarningModal({ url, onConfirm, onCancel, modalProps }: {
 }
 
 function handleLinkClick(e: MouseEvent): void {
-    if (scamDomains.size === 0) return;
+    if (e.type === "auxclick" && e.button !== 1) return;
 
-    const anchor = (e.target as Element).closest?.("a[href]") as HTMLAnchorElement | null;
-    if (!anchor) return;
+    const anchor = (e.target as Element).closest?.("a[href]");
+    if (!(anchor instanceof HTMLAnchorElement)) return;
 
-    const host = anchor.hostname.toLowerCase();
-    if (!scamDomains.has(host.startsWith("www.") ? host.slice(4) : host)) return;
+    if (scamDomains.size === 0) {
+        void loadScamList();
+        return;
+    }
 
-    const href = anchor.href;
+    if (!isScamHost(anchor.hostname)) return;
+
+    const { href } = anchor;
 
     e.preventDefault();
     e.stopImmediatePropagation();
 
-    openModal(props =>
-        React.createElement(ScamWarningModal, {
-            url: href,
-            onConfirm: () => {
+    openModal(props => (
+        <ScamWarningModal
+            url={href}
+            modalProps={props}
+            onConfirm={() => {
                 props.onClose();
                 window.open(href, "_blank", "noopener,noreferrer");
-            },
-            onCancel: props.onClose,
-            modalProps: props
-        })
-    );
+            }}
+        />
+    ));
 }
 
 export default definePlugin({
     name: "AntiScamLinks",
-    description: "Warns you before opening scam links. List from https://github.com/Discord-AntiScam/scam-links, loaded at startup (restart to retry).",
+    description: "Warns you before opening scam links. List from https://github.com/Discord-AntiScam/scam-links, loaded at startup.",
     authors: [
         { name: "irritably", id: 928787166916640838n },
         { name: "zfrancesck1", id: 456195985404592149n },
@@ -115,12 +138,16 @@ export default definePlugin({
     enabledByDefault: true,
 
     start() {
-        void fetchScamList();
+        void loadScamList();
         document.addEventListener("click", handleLinkClick, true);
+        document.addEventListener("auxclick", handleLinkClick, true);
     },
 
     stop() {
         document.removeEventListener("click", handleLinkClick, true);
+        document.removeEventListener("auxclick", handleLinkClick, true);
+        pending?.abort();
+        pending = null;
         scamDomains = new Set();
     }
 });
