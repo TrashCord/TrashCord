@@ -166,7 +166,12 @@ export function muxMp4(
         video: false,
         timescale: 48000,
         sizes: audioPackets.map(p => p.data.length),
-        deltas: audioPackets.map(p => Math.max(1, Math.round((p.dur ?? 20000) * 0.048))),
+        deltas: audioPackets.map((p, i) => {
+            const own = Math.max(1, Math.round((p.dur ?? 20000) * 0.048));
+            const next = audioPackets[i + 1];
+            const gap = next ? Math.round((next.time - p.time) * 0.048) : 0;
+            return gap > own + 480 ? gap : own;
+        }),
         keys: [],
         offsets: [],
         width: 0,

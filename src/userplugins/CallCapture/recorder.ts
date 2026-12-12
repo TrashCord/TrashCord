@@ -11,16 +11,29 @@ import { fixBufferDuration } from "./mediaFixer";
 import { startRewind, stopRewind } from "./rewind";
 import { Common, emitState, getNative, Levels, Profile, SaveResult } from "./shared";
 
+interface Slot {
+    stream: MediaStream | null;
+    src: MediaStreamAudioSourceNode | null;
+}
+
 interface Input {
     ctx: AudioContext;
     dest: MediaStreamAudioDestinationNode;
     micGain: GainNode | null;
     sysGain: GainNode | null;
     gate: AudioWorkletNode | null;
+    mic: Slot;
+    sys: Slot;
     video: MediaStream | null;
     streams: Array<MediaStream | null>;
     label: string;
     unlock: () => void;
+    common: Common;
+    p: Profile;
+    loopback: boolean;
+    busy: boolean;
+    dirty: boolean;
+    closed: boolean;
 }
 
 interface Recording {
@@ -99,6 +112,7 @@ let chunks: Blob[] = [];
 let pendingWrites: Promise<void> = Promise.resolve();
 let savedHandler: ((result: SaveResult) => void) | null = null;
 let muted = false;
+let devices = "";
 let warnedOutput = false;
 let watching = false;
 let levels: Levels = { micVolume: 100, othersVolume: 100, follow: true, gateDb: -50 };
@@ -132,6 +146,15 @@ function readMuted(): boolean {
     }
 }
 
+function deviceKey(): string {
+    const store = MediaEngineStore as any;
+    try {
+        return `${store?.getInputDeviceId?.()}|${store?.getOutputDeviceId?.()}`;
+    } catch {
+        return "";
+    }
+}
+
 function applyLevels() {
     const mic = levels.follow && muted ? 0 : levels.micVolume / 100;
     const others = levels.othersVolume / 100;
@@ -145,7 +168,17 @@ function applyLevels() {
     });
 }
 
+function renewAll() {
+    inputs.forEach(input => { void renew(input); });
+}
+
 function onMediaChange() {
+    const key = deviceKey();
+    if (key !== devices) {
+        devices = key;
+        renewAll();
+    }
+
     const next = readMuted();
     if (next === muted) return;
     muted = next;
@@ -160,9 +193,12 @@ function watch() {
     const store = MediaEngineStore as any;
     if (want) {
         muted = readMuted();
+        devices = deviceKey();
         store.addChangeListener(onMediaChange);
+        navigator.mediaDevices.addEventListener("devicechange", renewAll);
     } else {
         store.removeChangeListener(onMediaChange);
+        navigator.mediaDevices.removeEventListener("devicechange", renewAll);
     }
 }
 
@@ -177,9 +213,14 @@ function stopTracks(stream: MediaStream | null | undefined) {
 
 function closeInput(input: Input | null | undefined) {
     if (!input) return;
+    input.closed = true;
     inputs.delete(input);
     watch();
     input.unlock();
+    input.mic.src?.disconnect();
+    input.sys.src?.disconnect();
+    stopTracks(input.mic.stream);
+    stopTracks(input.sys.stream);
     input.streams.forEach(stopTracks);
     if (input.ctx.state !== "closed") input.ctx.close().catch(() => { });
 }
@@ -425,6 +466,15 @@ async function captureDesktop(target: string, dims: { width: number; height: num
     return null;
 }
 
+async function grabSystem(common: Common, loopback: boolean): Promise<MediaStream | null> {
+    const raw = loopback ? await captureDesktop("screen", VOICE_DIMS) : await captureInput(common.playback);
+    if (!raw) return null;
+
+    raw.getVideoTracks().forEach(tr => tr.stop());
+    const tracks = raw.getAudioTracks();
+    return tracks.length ? new MediaStream(tracks) : null;
+}
+
 async function addGate(ctx: AudioContext): Promise<AudioWorkletNode | null> {
     try {
         if (!gateUrl) gateUrl = URL.createObjectURL(new Blob([GATE_CODE], { type: "text/javascript" }));
@@ -437,6 +487,61 @@ async function addGate(ctx: AudioContext): Promise<AudioWorkletNode | null> {
 
 function clampMs(value: number): number {
     return Number.isFinite(value) ? Math.min(1000, Math.max(0, Math.round(value))) : 0;
+}
+
+function hook(input: Input, slot: Slot, to: AudioNode | null, stream: MediaStream) {
+    if (!to || input.closed) {
+        stopTracks(stream);
+        return;
+    }
+
+    const src = input.ctx.createMediaStreamSource(stream);
+    src.connect(to);
+    slot.src?.disconnect();
+    if (slot.stream !== stream) stopTracks(slot.stream);
+    slot.stream = stream;
+    slot.src = src;
+
+    const track = stream.getAudioTracks()[0];
+    if (track) track.onended = () => { void renew(input); };
+}
+
+function sameTrack(a: MediaStream | null, b: MediaStream | null): boolean {
+    const x = a?.getAudioTracks()[0];
+    const y = b?.getAudioTracks()[0];
+    return !!x && !!y && x.readyState === "live" && x.label === y.label;
+}
+
+async function renew(input: Input) {
+    if (input.busy) {
+        input.dirty = true;
+        return;
+    }
+    input.busy = true;
+
+    try {
+        do {
+            input.dirty = false;
+
+            const mic = input.p.mic ? await captureMic(input.common) : null;
+            const sys = input.p.others ? await grabSystem(input.common, input.loopback) : null;
+
+            if (input.closed) {
+                stopTracks(mic);
+                stopTracks(sys);
+                return;
+            }
+
+            if (mic) {
+                if (sameTrack(input.mic.stream, mic)) stopTracks(mic);
+                else hook(input, input.mic, input.gate ?? input.micGain, mic);
+            }
+
+            if (sys) hook(input, input.sys, input.sysGain, sys);
+        } while (input.dirty);
+    } finally {
+        input.busy = false;
+    }
 }
 
 async function openInput(common: Common, p: Profile, rate: number, alive: () => boolean): Promise<Input | null> {
@@ -515,40 +620,27 @@ async function openInput(common: Common, p: Profile, rate: number, alive: () => 
         const videoTracks = p.video ? desktop?.getVideoTracks() ?? [] : [];
         const video = videoTracks.length ? new MediaStream(videoTracks) : null;
 
+        const silence = audioCtx.createConstantSource();
+        silence.offset.value = 0;
+        silence.connect(dest);
+        silence.start();
+
         let micGain: GainNode | null = null;
         let sysGain: GainNode | null = null;
         let gate: AudioWorkletNode | null = null;
 
-        if (mic) {
+        if (p.mic) {
             gate = common.gateDb < 0 && !(navigator.userActivation && !navigator.userActivation.hasBeenActive) ? await addGate(audioCtx) : null;
             if (!alive()) return abort();
 
             micGain = audioCtx.createGain();
-            const source = audioCtx.createMediaStreamSource(mic);
-
-            if (gate) {
-                source.connect(gate);
-                gate.connect(micGain);
-            } else {
-                source.connect(micGain);
-            }
-
+            if (gate) gate.connect(micGain);
             micGain.connect(bus);
         }
 
-        if (sys) {
+        if (p.others) {
             sysGain = audioCtx.createGain();
-            audioCtx.createMediaStreamSource(sys).connect(sysGain);
             sysGain.connect(bus);
-        }
-
-        if (!mic && !sys) {
-            const osc = audioCtx.createOscillator();
-            const silent = audioCtx.createGain();
-            silent.gain.value = 0;
-            osc.connect(silent);
-            silent.connect(dest);
-            osc.start();
         }
 
         const label = [
@@ -556,7 +648,29 @@ async function openInput(common: Common, p: Profile, rate: number, alive: () => 
             sys ? "others on" : p.others ? "no others audio" : "others off"
         ].join(" · ");
 
-        const input: Input = { ctx: audioCtx, dest, micGain, sysGain, gate, video, streams, label, unlock };
+        const input: Input = {
+            ctx: audioCtx,
+            dest,
+            micGain,
+            sysGain,
+            gate,
+            mic: { stream: null, src: null },
+            sys: { stream: null, src: null },
+            video,
+            streams,
+            label,
+            unlock,
+            common,
+            p,
+            loopback,
+            busy: false,
+            dirty: false,
+            closed: false
+        };
+
+        if (mic) hook(input, input.mic, gate ?? micGain, mic);
+        if (sys) hook(input, input.sys, sysGain, sys);
+
         inputs.add(input);
         watch();
         applyLevels();

@@ -29,6 +29,8 @@ const hotkeys = new Map<string, string>();
 
 let activeStream: WriteStream | null = null;
 let activeTempPath: string | null = null;
+let clipHandle: FileHandle | null = null;
+let clipPath: string | null = null;
 
 function getDefaultSaveFolder(): string {
     for (const name of ["videos", "downloads", "home"] as const) {
@@ -336,16 +338,42 @@ export async function promptSaveRecording(_event: IpcMainInvokeEvent, buffer: Ui
     }
 }
 
-export async function writeClip(_event: IpcMainInvokeEvent, folderPath: string | null, filename: string, bytes: Uint8Array): Promise<string | null> {
+async function dropClip(keep: boolean) {
+    const handle = clipHandle;
+    const file = clipPath;
+    clipHandle = null;
+    clipPath = null;
+    await handle?.close().catch(() => { });
+    if (!keep && file) await unlink(file).catch(() => { });
+}
+
+export async function beginClip(_event: IpcMainInvokeEvent, folderPath: string | null, filename: string): Promise<string | null> {
     try {
+        await dropClip(false);
         const folder = resolveFolder(folderPath, "Clips");
         await mkdir(folder, { recursive: true });
         const destPath = path.join(folder, path.basename(filename));
-        await writeFile(destPath, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+        clipHandle = await open(destPath, "w");
+        clipPath = destPath;
         return destPath;
     } catch {
         return null;
     }
+}
+
+export async function appendClip(_event: IpcMainInvokeEvent, chunk: Uint8Array): Promise<boolean> {
+    try {
+        if (!clipHandle) return false;
+        await clipHandle.writeFile(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function endClip(_event: IpcMainInvokeEvent, ok: boolean): Promise<boolean> {
+    await dropClip(ok === true);
+    return true;
 }
 
 export function showInFolder(_event: IpcMainInvokeEvent, filePath: string): void {

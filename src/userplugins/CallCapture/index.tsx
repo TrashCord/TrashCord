@@ -35,6 +35,7 @@ const BUTTON_IDS: Record<ButtonId, string> = {
 };
 
 const LOOPBACK_INPUT = /mix|missaggio|mixage|cable|voicemeeter|vb-audio|loopback|what u hear/i;
+const CLIP_CHUNK = 4194304;
 
 const TYPES: Item[] = [["Voice Only", "voice"], ["Voice + Video", "video"]];
 const SOURCES: Item[] = [["Mic + Others", "both"], ["Mic Only", "mic"], ["Others Only", "others"]];
@@ -749,22 +750,34 @@ async function clip(channelId?: string) {
         }
 
         const filename = `Discord Clip ${stamp(new Date(Date.now() - res.seconds * 1000))}.${res.ext}`;
-        const bytes = new Uint8Array(await res.blob.arrayBuffer());
-        const path: string | null = await getNative()?.writeClip(settings.store.replayFolder, filename, bytes);
+        const native = getNative();
+        const savedPath: string | null = await native?.beginClip(settings.store.replayFolder, filename);
 
-        if (!path) {
+        if (!savedPath) {
             fail("Failed to save clip.");
             return;
         }
 
-        say("Clip saved", fmtDuration(res.seconds), path);
+        let ok = true;
+        for (let i = 0; ok && i < res.blob.size; i += CLIP_CHUNK) {
+            ok = (await native.appendClip(new Uint8Array(await res.blob.slice(i, i + CLIP_CHUNK).arrayBuffer()))) === true;
+        }
+        await native.endClip(ok);
+
+        if (!ok) {
+            fail("Failed to save clip.");
+            return;
+        }
+
+        say("Clip saved", fmtDuration(res.seconds), savedPath);
         void sound("clipSaved");
 
         if (settings.store.replayUpload) {
             const channel = ChannelStore.getChannel(channelId ?? SelectedChannelStore.getChannelId());
-            if (channel) UploadHandler.promptToUpload([new File([bytes], filename, { type: res.blob.type })], channel, 0);
+            if (channel) UploadHandler.promptToUpload([new File([res.blob], filename, { type: res.blob.type })], channel, 0);
         }
     } catch {
+        void getNative()?.endClip?.(false);
         fail("Failed to save clip.");
     } finally {
         busy = false;

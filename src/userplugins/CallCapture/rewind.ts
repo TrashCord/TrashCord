@@ -39,6 +39,7 @@ interface Source {
 
 const MAX_VIDEO_BYTES = 536870912;
 const KEEP_US = 3000000;
+const GONE: Entry = { data: new Uint8Array(0), time: 0, dur: 0, key: false };
 
 const AVC_LEVELS: Array<[string, number, number, number]> = [
     ["1f", 3600, 108000, 17500],
@@ -61,86 +62,46 @@ const VP9_LEVELS: Array<[string, number, number]> = [
 ];
 
 class Ring {
-    buf = new Uint8Array(0);
-    used = 0;
-    base = 0;
+    list: Entry[] = [];
     first = 0;
     total = 0;
-    sizes: number[] = [];
-    times: number[] = [];
-    durs: number[] = [];
-    keys: boolean[] = [];
+    bytes = 0;
 
-    reset(capacity: number) {
-        this.buf = new Uint8Array(capacity);
-        this.used = 0;
-        this.base = 0;
+    reset() {
+        this.list = [];
         this.first = 0;
         this.total = 0;
-        this.sizes = [];
-        this.times = [];
-        this.durs = [];
-        this.keys = [];
+        this.bytes = 0;
     }
 
     get count() {
-        return this.sizes.length - this.first;
-    }
-
-    get bytes() {
-        return this.used - this.base;
+        return this.list.length - this.first;
     }
 
     push(src: Source, time: number, dur: number, key: boolean) {
-        const size = src.byteLength;
-
-        if (this.used + size > this.buf.length) {
-            this.compact();
-            if (this.used + size > this.buf.length) {
-                const bigger = new Uint8Array(Math.max(this.buf.length * 2, this.used + size));
-                bigger.set(this.buf.subarray(0, this.used));
-                this.buf = bigger;
-            }
-        }
-
-        src.copyTo(this.buf.subarray(this.used, this.used + size));
-        this.used += size;
-        this.sizes.push(size);
-        this.times.push(time);
-        this.durs.push(dur);
-        this.keys.push(key);
+        const data = new Uint8Array(src.byteLength);
+        src.copyTo(data);
+        this.list.push({ data, time, dur, key });
+        this.bytes += data.length;
         this.total += dur;
     }
 
-    trim(drop: (index: number) => boolean) {
-        while (this.first < this.sizes.length - 1 && drop(this.first)) {
-            this.total -= this.durs[this.first];
-            this.base += this.sizes[this.first];
-            this.first++;
+    trim(drop: (entry: Entry) => boolean) {
+        while (this.first < this.list.length - 1 && drop(this.list[this.first])) {
+            const entry = this.list[this.first];
+            this.total -= entry.dur;
+            this.bytes -= entry.data.length;
+            this.list[this.first++] = GONE;
         }
-        if (this.first >= 1024) this.compact();
-    }
 
-    compact() {
-        if (this.first === 0) return;
-        this.buf.copyWithin(0, this.base, this.used);
-        this.used -= this.base;
-        this.base = 0;
-        this.sizes.splice(0, this.first);
-        this.times.splice(0, this.first);
-        this.durs.splice(0, this.first);
-        this.keys.splice(0, this.first);
-        this.first = 0;
+        if (this.first >= 512) {
+            this.list.splice(0, this.first);
+            this.first = 0;
+        }
     }
 
     entries(): Entry[] {
-        const out: Entry[] = [];
-        let offset = this.base;
-        for (let i = this.first; i < this.sizes.length; i++) {
-            out.push({ data: this.buf.subarray(offset, offset + this.sizes[i]), time: this.times[i], dur: this.durs[i], key: this.keys[i] });
-            offset += this.sizes[i];
-        }
-        return out;
+        return this.list.slice(this.first);
     }
 }
 
@@ -208,7 +169,7 @@ function onAudioPacket(chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadat
     const dur = chunk.duration ?? 20000;
     audio.push(chunk, aAnchor + (chunk.timestamp - aBase), dur, true);
 
-    if (limitUs > 0) audio.trim(i => audio.total - audio.durs[i] > limitUs + (vReader ? KEEP_US : 0));
+    if (limitUs > 0) audio.trim(e => audio.total - e.dur > limitUs + (vReader ? KEEP_US : 0));
 }
 
 function onVideoChunk(chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) {
@@ -221,7 +182,7 @@ function onVideoChunk(chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata
     video.push(chunk, time, 0, chunk.type === "key");
     newestVideo = time;
 
-    video.trim(i => video.bytes > MAX_VIDEO_BYTES || (limitUs > 0 && newestVideo - video.times[i] > limitUs + KEEP_US));
+    video.trim(e => video.bytes > MAX_VIDEO_BYTES || (limitUs > 0 && newestVideo - e.time > limitUs + KEEP_US));
 }
 
 function createAudioEncoder(my: number, rate: number, count: number, bitrate: number): AudioEncoder | null {
@@ -374,7 +335,7 @@ function dropVideo() {
         } catch { }
     }
 
-    video.reset(0);
+    video.reset();
     vDesc = undefined;
     newestVideo = 0;
 }
@@ -390,7 +351,7 @@ export function startRewind(cfg: ReplayConfig): boolean {
         origin = performance.now();
         vFormat = cfg.format;
         setRewindSeconds(cfg.seconds);
-        audio.reset(1 << 20);
+        audio.reset();
         aReader = new Processor({ track, maxBufferSize: 256 }).readable.getReader();
 
         const my = ++token;
@@ -398,7 +359,7 @@ export function startRewind(cfg: ReplayConfig): boolean {
 
         const videoTrack = cfg.video?.getVideoTracks()[0];
         if (videoTrack && typeof VideoEncoder !== "undefined") {
-            video.reset(1 << 22);
+            video.reset();
             vReader = new Processor({ track: videoTrack, maxBufferSize: 3 }).readable.getReader();
             void pumpVideo(my, vReader!, cfg);
         }
@@ -427,7 +388,7 @@ export function stopRewind() {
     }
 
     dropVideo();
-    audio.reset(0);
+    audio.reset();
     head = undefined;
 
     if (rd) emitState();
