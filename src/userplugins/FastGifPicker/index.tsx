@@ -5,14 +5,13 @@
  */
 
 import { definePluginSettings } from "@api/Settings";
-import { Text } from "@components/Text";
 import { Button } from "@components/Button";
 import { Card } from "@components/Card";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Flex } from "@components/Flex";
-import { Logger } from "@utils/Logger";
+import { Text } from "@components/Text";
 import definePlugin, { OptionType } from "@utils/types";
-import { React, useEffect, useMemo, useRef, UserSettingsActionCreators, useState } from "@webpack/common";
+import { React, useEffect, useRef, UserSettingsActionCreators, useState } from "@webpack/common";
 import type { ElementType, MutableRefObject, ReactElement, ReactNode, Ref, SyntheticEvent } from "react";
 
 const PREVIEW_CACHE_LIMIT = 500;
@@ -23,12 +22,10 @@ const DEFAULT_RETRY_COUNT = 2;
 const LOAD_SLOT_TIMEOUT_MS = 12000;
 const BACKGROUND_PRELOAD_TIMEOUT_MS = 12000;
 const RETRY_DELAY_MS = 650;
-const STATS_REFRESH_MS = 1000;
 const SEEN_PREVIEW_LIMIT = 2000;
 const TRANSPARENT_IMAGE_SRC = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
 const RETRY_PARAM = "fast_gif_retry";
 const GIF_EXTENSION_RE = /\.gif(?:$|[?#])/i;
-const logger = new Logger("FastGifPicker");
 
 type PreviewMode = "webp" | "static" | "hover" | "original";
 
@@ -79,7 +76,15 @@ interface LoadQueueEntry {
     start: () => void;
 }
 
+interface FailState {
+    attempt: number;
+    original: boolean;
+    src: string;
+}
+
 type PreviewLoadListener = (loaded: boolean) => void;
+
+const IDLE_FAIL: FailState = { attempt: 0, original: false, src: "" };
 
 const previewUrlCache = new Map<string, string>();
 const loadedPreviewUrls = new Set<string>();
@@ -89,6 +94,7 @@ const backgroundPreloadQueue: string[] = [];
 const backgroundPreloadImages = new Map<HTMLImageElement, ReturnType<typeof setTimeout>>();
 const loadQueue: LoadQueueEntry[] = [];
 const seenOriginalSrcs = new Set<string>();
+const processedLists = new WeakMap<object, number>();
 const stats: FastGifStats = {
     backgroundFailed: 0,
     backgroundLoaded: 0,
@@ -126,10 +132,12 @@ const GIF_IMAGE_SETTING_KEYS = [
 
 let activeLoads = 0;
 let activeBackgroundPreloads = 0;
+let listEpoch = 0;
 let discordMediaHosts: Set<string> | undefined;
 let favoritePreloadTimer: ReturnType<typeof setTimeout> | undefined;
 
 function clearCaches() {
+    listEpoch++;
     previewUrlCache.clear();
     loadedPreviewUrls.clear();
     backgroundPreloadQueued.clear();
@@ -137,8 +145,8 @@ function clearCaches() {
     cancelBackgroundPreloads();
 }
 
-function bumpStat(stat: keyof FastGifStats, by = 1) {
-    stats[stat] += by;
+function bumpStat(stat: keyof FastGifStats) {
+    stats[stat]++;
 }
 
 function recordSeenPreview(src: string) {
@@ -150,7 +158,7 @@ function recordSeenPreview(src: string) {
         if (oldest) seenOriginalSrcs.delete(oldest);
     }
 
-    bumpStat("seenPreviews");
+    stats.seenPreviews++;
 }
 
 function resetStats() {
@@ -207,6 +215,7 @@ const settings = definePluginSettings({
         description: "Preload every GIF preview the picker knows about in the background.",
         default: false,
         onChange: enabled => {
+            listEpoch++;
             if (enabled) return;
 
             backgroundPreloadQueued.clear();
@@ -249,7 +258,7 @@ const settings = definePluginSettings({
 export default definePlugin({
     name: "FastGifPicker",
     description: "Makes the GIF picker load lighter previews, retry failures, and avoid starting too many GIFs at once.",
-    authors: [{ name: "irritably", id: 928787166916640838n }],
+    authors: [{ name: "irritably", id: 928787166916640838n }, { name: "zfrancesck1", id: 456195985404592149n }],
     tags: ["Media", "Utility"],
     enabledByDefault: false,
     settings,
@@ -280,15 +289,16 @@ export default definePlugin({
             favoritePreloadTimer = undefined;
         }
 
-        activeLoads = 0;
-        clearCaches();
-        previewLoadListeners.clear();
-
         for (const entry of loadQueue) {
             entry.cancelled = true;
         }
 
         loadQueue.length = 0;
+        activeLoads = 0;
+        clearCaches();
+        previewLoadListeners.clear();
+        seenOriginalSrcs.clear();
+        discordMediaHosts = undefined;
     },
 
     renderOptimizedGif(renderGif: () => ReactNode) {
@@ -297,6 +307,9 @@ export default definePlugin({
 
     preloadGifList<T extends readonly GifData[] | undefined>(gifs: T): T {
         if (!settings.store.preloadAllInBackground || !Array.isArray(gifs)) return gifs;
+        if (processedLists.get(gifs) === listEpoch) return gifs;
+
+        processedLists.set(gifs, listEpoch);
 
         let preloaded = 0;
         const limit = getBackgroundPreloadLimit();
@@ -321,13 +334,6 @@ function StatsPanel() {
     const [open, setOpen] = useState(false);
     const [snapshot, setSnapshot] = useState(getStatsSnapshot);
 
-    useEffect(() => {
-        if (!open) return;
-
-        const interval = setInterval(() => setSnapshot(getStatsSnapshot()), STATS_REFRESH_MS);
-        return () => clearInterval(interval);
-    }, [open]);
-
     return (
         <Card variant="primary">
             <Flex flexDirection="column" gap="12px">
@@ -335,16 +341,25 @@ function StatsPanel() {
                     <Text size="md" weight="semibold">FastGifPicker stats</Text>
                     <Flex gap="8px" alignItems="center">
                         {open && (
-                            <Button
-                                size="small"
-                                variant="secondary"
-                                onClick={() => {
-                                    resetStats();
-                                    setSnapshot(getStatsSnapshot());
-                                }}
-                            >
-                                Reset stats
-                            </Button>
+                            <>
+                                <Button
+                                    size="small"
+                                    variant="secondary"
+                                    onClick={() => setSnapshot(getStatsSnapshot())}
+                                >
+                                    Refresh
+                                </Button>
+                                <Button
+                                    size="small"
+                                    variant="secondary"
+                                    onClick={() => {
+                                        resetStats();
+                                        setSnapshot(getStatsSnapshot());
+                                    }}
+                                >
+                                    Reset stats
+                                </Button>
+                            </>
                         )}
                         <Button
                             size="small"
@@ -391,7 +406,7 @@ function optimizeNode(node: ReactNode): ReactNode {
         return <SafeOptimizedGifImage key={node.key ?? undefined} element={node} />;
     }
 
-    if (children == null) return node;
+    if (children == null || typeof children !== "object") return node;
 
     if (Array.isArray(children)) {
         let changed = false;
@@ -411,61 +426,63 @@ function optimizeNode(node: ReactNode): ReactNode {
     return createElement(node, Object.assign({}, props, { children: nextChild }));
 }
 
+function clearRetryTimer(ref: MutableRefObject<ReturnType<typeof setTimeout> | undefined>) {
+    if (ref.current === undefined) return;
+
+    clearTimeout(ref.current);
+    ref.current = undefined;
+}
+
 function OptimizedGifImage({ element }: { element: GifReactElement; }) {
     const props = element.props as GifImageProps;
     const { onError, onLoad, onMouseEnter, onMouseLeave, src } = props;
     const originalSrc = typeof src === "string" ? src : "";
     const imageSettings = settings.use(GIF_IMAGE_SETTING_KEYS);
     const previewMode = imageSettings.previewMode as PreviewMode;
+    const remember = imageSettings.rememberLoadedPreviews;
+    const preloadAll = imageSettings.preloadAllInBackground;
     const hoverMode = previewMode === "hover";
-    const [canLoad, setCanLoad] = useState(false);
-    const [attempt, setAttempt] = useState(0);
+    const [fail, setFail] = useState(IDLE_FAIL);
+    const [readyKey, setReadyKey] = useState("");
     const [hovered, setHovered] = useState(false);
-    const [useOriginal, setUseOriginal] = useState(false);
     const releaseRef = useRef<(() => void) | undefined>(undefined);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-    const effectivePreviewMode = hoverMode && !hovered ? "static" : hoverMode ? "webp" : previewMode;
 
-    const baseSrc = useMemo(
-        () => useOriginal ? originalSrc : getPreviewSrc(originalSrc, effectivePreviewMode),
-        [originalSrc, useOriginal, effectivePreviewMode]
-    );
+    const current = fail.src === originalSrc ? fail : IDLE_FAIL;
+    const attempt = current.attempt;
+    const useOriginal = current.original;
+    const effectivePreviewMode: PreviewMode = hoverMode ? (hovered ? "webp" : "static") : previewMode;
+    const baseSrc = useOriginal ? originalSrc : getPreviewSrc(originalSrc, effectivePreviewMode);
+    const loadKey = `${attempt}|${baseSrc}`;
+    const canLoad = readyKey === loadKey || (remember && loadedPreviewUrls.has(baseSrc));
     const imageSrc = canLoad ? getRetrySrc(baseSrc, attempt) : TRANSPARENT_IMAGE_SRC;
 
     useEffect(() => {
-        if (retryTimerRef.current) {
-            clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = undefined;
-        }
-
         recordSeenPreview(originalSrc);
-        setAttempt(0);
-        setUseOriginal(false);
+        return () => clearRetryTimer(retryTimerRef);
     }, [originalSrc]);
 
     useEffect(() => {
-        setCanLoad(false);
-
-        if (imageSettings.rememberLoadedPreviews && loadedPreviewUrls.has(baseSrc)) {
+        if (remember && loadedPreviewUrls.has(baseSrc)) {
             bumpStat("cacheHits");
-            setCanLoad(true);
             return;
         }
 
         let timeout: ReturnType<typeof setTimeout> | undefined;
+        let unsubscribe: (() => void) | undefined;
+
         const startVisibleLoad = () => {
             releaseLoadSlot(releaseRef);
             releaseRef.current = acquireLoadSlot(() => {
-                setCanLoad(true);
+                setReadyKey(loadKey);
                 timeout = setTimeout(() => releaseLoadSlot(releaseRef), LOAD_SLOT_TIMEOUT_MS);
             });
         };
-        let unsubscribe: (() => void) | undefined;
 
-        if (imageSettings.preloadAllInBackground && !useOriginal && attempt === 0) {
+        if (preloadAll && !useOriginal && attempt === 0) {
             unsubscribe = subscribePreviewLoad(baseSrc, loaded => {
                 if (loaded) {
-                    setCanLoad(true);
+                    setReadyKey(loadKey);
                     return;
                 }
 
@@ -478,14 +495,10 @@ function OptimizedGifImage({ element }: { element: GifReactElement; }) {
 
         return () => {
             unsubscribe?.();
-            if (retryTimerRef.current) {
-                clearTimeout(retryTimerRef.current);
-                retryTimerRef.current = undefined;
-            }
             if (timeout) clearTimeout(timeout);
             releaseLoadSlot(releaseRef);
         };
-    }, [baseSrc, attempt, useOriginal, imageSettings.preloadAllInBackground, imageSettings.rememberLoadedPreviews]);
+    }, [loadKey, baseSrc, attempt, useOriginal, preloadAll, remember]);
 
     const nextProps = Object.assign({}, props, {
         decoding: props.decoding ?? "async",
@@ -497,18 +510,17 @@ function OptimizedGifImage({ element }: { element: GifReactElement; }) {
 
             if (attempt < getRetryCount()) {
                 bumpStat("retryAttempts");
-                if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+                clearRetryTimer(retryTimerRef);
                 retryTimerRef.current = setTimeout(() => {
                     retryTimerRef.current = undefined;
-                    setAttempt(value => value + 1);
+                    setFail({ attempt: attempt + 1, original: useOriginal, src: originalSrc });
                 }, RETRY_DELAY_MS);
                 return;
             }
 
             if (!useOriginal && baseSrc !== originalSrc) {
                 bumpStat("originalFallbacks");
-                setUseOriginal(true);
-                setAttempt(0);
+                setFail({ attempt: 0, original: true, src: originalSrc });
                 return;
             }
 
@@ -517,11 +529,7 @@ function OptimizedGifImage({ element }: { element: GifReactElement; }) {
         onLoad: (event: SyntheticEvent<HTMLElement>) => {
             if (imageSrc === TRANSPARENT_IMAGE_SRC) return;
 
-            if (retryTimerRef.current) {
-                clearTimeout(retryTimerRef.current);
-                retryTimerRef.current = undefined;
-            }
-
+            clearRetryTimer(retryTimerRef);
             bumpStat("loadedPreviews");
             rememberLoadedUrl(baseSrc);
             releaseLoadSlot(releaseRef);
@@ -536,7 +544,7 @@ function OptimizedGifImage({ element }: { element: GifReactElement; }) {
             onMouseEnter?.(event);
         },
         onMouseLeave: (event: SyntheticEvent<HTMLElement>) => {
-            if (hoverMode) setHovered(false);
+            if (hoverMode && hovered) setHovered(false);
             onMouseLeave?.(event);
         },
         src: imageSrc
@@ -607,8 +615,11 @@ function releaseQueueEntry(entry: LoadQueueEntry) {
 }
 
 function releaseLoadSlot(releaseRef: MutableRefObject<(() => void) | undefined>) {
-    releaseRef.current?.();
+    const release = releaseRef.current;
+    if (!release) return;
+
     releaseRef.current = undefined;
+    release();
 }
 
 function pumpLoadQueue() {
@@ -682,15 +693,15 @@ function getFavoriteGifUrls() {
         const { gifs } = favoriteGifs as { gifs?: unknown; };
         if (!gifs || typeof gifs !== "object") return [];
 
-        return Object.keys(gifs).filter(shouldOptimizeSrc);
-    } catch (err) {
-        logger.debug("Failed to read favorite GIFs.", err);
+        return Object.keys(gifs).filter(key => shouldOptimizeSrc(key));
+    } catch {
         return [];
     }
 }
 
 function rememberLoadedUrl(src: string) {
-    if (!settings.store.rememberLoadedPreviews && !settings.store.preloadAllInBackground && !settings.store.preloadFavoritesOnStart) return;
+    const { preloadAllInBackground, preloadFavoritesOnStart, rememberLoadedPreviews } = settings.store;
+    if (!rememberLoadedPreviews && !preloadAllInBackground && !preloadFavoritesOnStart) return;
 
     loadedPreviewUrls.add(src);
 
@@ -718,7 +729,7 @@ function subscribePreviewLoad(src: string, listener: PreviewLoadListener) {
 
     return () => {
         listeners.delete(listener);
-        if (!listeners.size) previewLoadListeners.delete(src);
+        if (!listeners.size && previewLoadListeners.get(src) === listeners) previewLoadListeners.delete(src);
     };
 }
 
@@ -752,11 +763,14 @@ function preloadImage(src: string) {
         backgroundPreloadImages.delete(image);
         backgroundPreloadQueued.delete(src);
         activeBackgroundPreloads = Math.max(0, activeBackgroundPreloads - 1);
+        image.onload = null;
+        image.onerror = null;
 
         if (loaded) {
             bumpStat("backgroundLoaded");
             rememberLoadedUrl(src);
         } else {
+            image.src = TRANSPARENT_IMAGE_SRC;
             bumpStat("backgroundFailed");
             const listeners = previewLoadListeners.get(src);
             if (listeners) {
@@ -853,13 +867,12 @@ function getRetrySrc(src: string, attempt: number) {
 }
 
 function shouldOptimizeSrc(src: string) {
-    if (src.startsWith("data:") || src.startsWith("blob:")) return false;
+    if (!GIF_EXTENSION_RE.test(src) || src.startsWith("data:") || src.startsWith("blob:")) return false;
 
     try {
-        const url = new URL(src);
-        return url.pathname.toLowerCase().endsWith(".gif");
+        return new URL(src).pathname.toLowerCase().endsWith(".gif");
     } catch {
-        return GIF_EXTENSION_RE.test(src);
+        return true;
     }
 }
 
@@ -876,15 +889,16 @@ function getDiscordMediaHosts() {
 
     const { CDN_HOST, IMAGE_PROXY_ENDPOINTS, MEDIA_PROXY_ENDPOINT } = window.GLOBAL_ENV;
 
-    discordMediaHosts = new Set();
-    addEndpointHost(discordMediaHosts, CDN_HOST);
+    const hosts = new Set<string>();
+    addEndpointHost(hosts, CDN_HOST);
 
     for (const endpoint of (IMAGE_PROXY_ENDPOINTS ?? "").split(",")) {
-        addEndpointHost(discordMediaHosts, endpoint);
+        addEndpointHost(hosts, endpoint);
     }
 
-    addEndpointHost(discordMediaHosts, MEDIA_PROXY_ENDPOINT);
-    return discordMediaHosts;
+    addEndpointHost(hosts, MEDIA_PROXY_ENDPOINT);
+    discordMediaHosts = hosts;
+    return hosts;
 }
 
 function addEndpointHost(hosts: Set<string>, endpoint: string) {

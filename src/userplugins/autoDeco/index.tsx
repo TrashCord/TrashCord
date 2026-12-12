@@ -39,6 +39,8 @@ const startStream = findByCodeLazy('type:"STREAM_START"');
 const getDesktopSources = findByCodeLazy("desktop sources");
 
 const WAIT_SOUND_URL = "https://cdn.jsdelivr.net/gh/Equicord/Equibored@main/sounds/waitForSlot/notification.mp3";
+const CAMERA_RETRY_MS = 250;
+const CAMERA_MAX_TRIES = 40;
 
 const OP_OPTIONS = [
     { label: "Off",       value: "off", default: true  },
@@ -77,11 +79,43 @@ function SectionSeparator(title: string) {
     );
 }
 
-function getIds(): string[] { try { return JSON.parse(settings.store.targetUserIds); } catch { return []; } }
+let idsRaw = "";
+let idsList: string[] = [];
+let idsSet = new Set<string>();
+
+function parseIds(raw: string): string[] {
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((x: unknown) => typeof x === "string") : [];
+    } catch {
+        return [];
+    }
+}
+
+function syncIds() {
+    const raw = settings.store.targetUserIds;
+    if (raw === idsRaw) return;
+    idsRaw = raw;
+    idsList = parseIds(raw);
+    idsSet = new Set(idsList);
+}
+
+function getIds(): string[] {
+    syncIds();
+    return idsList;
+}
+
+function getIdSet(): Set<string> {
+    syncIds();
+    return idsSet;
+}
+
 function setIds(ids: string[]) { settings.store.targetUserIds = JSON.stringify(ids); }
 
 let waitingChannelId: string | null = null;
 let waitingTriggerUsers = new Set<string>();
+let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+let cameraTimer: ReturnType<typeof setTimeout> | undefined;
 
 function cancelWait() { waitingChannelId = null; waitingTriggerUsers = new Set(); }
 function startWaiting(channelId: string, userIds: string[]) { waitingChannelId = channelId; waitingTriggerUsers = new Set(userIds); }
@@ -98,9 +132,28 @@ function checkOp(op: string, a: number, b: number): boolean {
 }
 
 function getRandomVoiceChannel(triggeredGuildId: string, excludeChannelId: string): string | null {
-    const guildIds = [triggeredGuildId, ...settings.store.rvServers.split("/").filter(Boolean)];
-    const candidates: string[] = [];
+    const s = settings.store;
+    const guildIds = new Set<string>([triggeredGuildId, ...s.rvServers.split("/").filter(Boolean)]);
+    const excluded = new Set(s.rvExcludedChannels.split("/").filter(Boolean));
     const currentUserId = UserStore.getCurrentUser().id;
+
+    const avoidStages = s.rvAvoidStages;
+    const avoidAFK = s.rvAvoidAFK;
+    const avoidStates = s.rvAvoidStates;
+    const includeStates = s.rvIncludeStates;
+    const filterDeafen = s.rvFilterDeafen;
+    const filterVideo = s.rvFilterVideo;
+    const filterStream = s.rvFilterStream;
+    const filterMute = s.rvFilterMute;
+    const userOp = s.rvUserAmountOperation;
+    const userAmount = s.rvUserAmount;
+    const spacesOp = s.rvSpacesLeftOperation;
+    const spacesLeftTarget = s.rvSpacesLeft;
+    const limitOp = s.rvVcLimitOperation;
+    const limitTarget = s.rvVcLimit;
+
+    let picked: string | null = null;
+    let count = 0;
 
     for (const guildId of guildIds) {
         const guildChannels = GuildChannelStore.getChannels(guildId);
@@ -108,53 +161,52 @@ function getRandomVoiceChannel(triggeredGuildId: string, excludeChannelId: strin
 
         for (const entry of vocalEntries) {
             const ch = entry.channel ?? entry;
-            if (!ch?.id || ch.id === excludeChannelId) continue;
-            const excludedChannels = settings.store.rvExcludedChannels.split("/").filter(Boolean);
-            if (excludedChannels.includes(ch.id)) continue;
-            if (settings.store.rvAvoidStages && ch.isGuildStageVoice?.()) continue;
+            if (!ch?.id || ch.id === excludeChannelId || excluded.has(ch.id)) continue;
+            if (avoidStages && ch.isGuildStageVoice?.()) continue;
             if (!PermissionStore.can(PermissionsBits.CONNECT, ch)) continue;
-            if (settings.store.rvAvoidAFK && !PermissionStore.can(PermissionsBits.SPEAK, ch)) continue;
+            if (avoidAFK && !PermissionStore.can(PermissionsBits.SPEAK, ch)) continue;
 
             const states = VoiceStateStore.getVoiceStatesForChannel(ch.id);
+            if (states[currentUserId]) continue;
+
             const stateValues = Object.values(states) as any[];
             const userCount = stateValues.length;
             const vcLimit = ch.userLimit === 0 ? 99 : ch.userLimit;
             const spacesLeft = vcLimit - userCount;
 
             if (userCount >= vcLimit) continue;
-            if (Object.keys(states).includes(currentUserId)) continue;
 
-            if (!checkOp(settings.store.rvUserAmountOperation, userCount, settings.store.rvUserAmount)) continue;
-            if (!checkOp(settings.store.rvSpacesLeftOperation, spacesLeft, settings.store.rvSpacesLeft)) continue;
-            if (!checkOp(settings.store.rvVcLimitOperation, vcLimit, settings.store.rvVcLimit)) continue;
+            if (!checkOp(userOp, userCount, userAmount)) continue;
+            if (!checkOp(spacesOp, spacesLeft, spacesLeftTarget)) continue;
+            if (!checkOp(limitOp, vcLimit, limitTarget)) continue;
 
-            if (settings.store.rvAvoidStates && stateValues.length > 0) {
+            if (avoidStates && userCount > 0) {
                 let mismatches = 0;
-                for (const s of stateValues) {
-                    if (settings.store.rvFilterDeafen && s.selfDeaf) mismatches++;
-                    if (settings.store.rvFilterVideo && !s.selfVideo) mismatches++;
-                    if (settings.store.rvFilterStream && !s.selfStream) mismatches++;
-                    if (!settings.store.rvFilterDeafen && settings.store.rvFilterMute && s.selfMute) mismatches++;
+                for (const st of stateValues) {
+                    if (filterDeafen && st.selfDeaf) mismatches++;
+                    if (filterVideo && !st.selfVideo) mismatches++;
+                    if (filterStream && !st.selfStream) mismatches++;
+                    if (!filterDeafen && filterMute && st.selfMute) mismatches++;
                 }
                 if (mismatches > 0) continue;
             }
 
-            if (settings.store.rvIncludeStates && !settings.store.rvAvoidStates && stateValues.length > 0) {
-                const anyMatch = stateValues.some(s =>
-                    (!settings.store.rvFilterDeafen || s.selfDeaf) &&
-                    (!settings.store.rvFilterVideo || s.selfVideo) &&
-                    (!settings.store.rvFilterStream || s.selfStream) &&
-                    (settings.store.rvFilterDeafen || !settings.store.rvFilterMute || s.selfMute)
+            if (includeStates && !avoidStates && userCount > 0) {
+                const anyMatch = stateValues.some(st =>
+                    (!filterDeafen || st.selfDeaf) &&
+                    (!filterVideo || st.selfVideo) &&
+                    (!filterStream || st.selfStream) &&
+                    (filterDeafen || !filterMute || st.selfMute)
                 );
                 if (!anyMatch) continue;
             }
 
-            candidates.push(ch.id);
+            count++;
+            if (Math.random() * count < 1) picked = ch.id;
         }
     }
 
-    if (!candidates.length) return null;
-    return candidates[Math.floor(Math.random() * candidates.length)];
+    return picked;
 }
 
 async function autoStream() {
@@ -168,11 +220,23 @@ async function autoStream() {
 }
 
 function autoCamera() {
-    const check = setInterval(() => {
-        if (document.querySelector('[aria-label="Turn off Camera" i]')) { clearInterval(check); return; }
+    if (cameraTimer) clearTimeout(cameraTimer);
+
+    let tries = 0;
+    const attempt = () => {
+        cameraTimer = undefined;
+        if (document.querySelector('[aria-label="Turn off Camera" i]')) return;
+
         const on = document.querySelector('[aria-label="Turn on Camera" i]') as HTMLButtonElement | null;
-        if (on) { clearInterval(check); on.click(); }
-    }, 50);
+        if (on) {
+            on.click();
+            return;
+        }
+
+        if (++tries < CAMERA_MAX_TRIES) cameraTimer = setTimeout(attempt, CAMERA_RETRY_MS);
+    };
+
+    cameraTimer = setTimeout(attempt, CAMERA_RETRY_MS);
 }
 
 function joinVoiceChannel(channelId: string) {
@@ -399,8 +463,7 @@ export const settings = definePluginSettings({
 
 function TrackedUsersList() {
     const { plugins: { AutoDeco: { targetUserIds } } } = useSettings(["plugins.AutoDeco.targetUserIds"]);
-    let ids: string[] = [];
-    try { ids = JSON.parse(targetUserIds); } catch { }
+    const ids = parseIds(targetUserIds);
 
     return (
         <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -534,10 +597,133 @@ function AutoDecoHeaderButton() {
     );
 }
 
+function handleWait(voiceStates: VoiceState[]) {
+    const target = waitingChannelId;
+    if (!target) return;
+
+    let touched = false;
+    for (const vs of voiceStates) {
+        if (vs.channelId === target || vs.oldChannelId === target) {
+            touched = true;
+            break;
+        }
+    }
+    if (!touched) return;
+
+    const targetChannel = ChannelStore.getChannel(target);
+    if (!targetChannel) {
+        cancelWait();
+        return;
+    }
+
+    const states = VoiceStateStore.getVoiceStatesForChannel(target);
+    const hasRoom = !targetChannel.userLimit || Object.keys(states).length < targetChannel.userLimit;
+    if (!hasRoom) return;
+
+    let triggerLeft = false;
+    for (const id of waitingTriggerUsers) {
+        if (!states[id]) {
+            triggerLeft = true;
+            break;
+        }
+    }
+    if (!triggerLeft) return;
+
+    cancelWait();
+
+    if (settings.store.waitNotificationSound) playAudio(WAIT_SOUND_URL);
+
+    if (settings.store.waitAutoJoin) {
+        joinVoiceChannel(target);
+        if (settings.store.showToasts)
+            showToast({ text: "WaitForSlot: slot available, rejoining!", variant: "success" });
+    } else {
+        showNotice(`A spot opened in #${targetChannel.name}!`, "Rejoin", () => {
+            popNotice();
+            joinVoiceChannel(target);
+        });
+    }
+}
+
+function handleLeaveEmpty(voiceStates: VoiceState[], currentChannelId: string) {
+    let someoneLeft = false;
+    for (const vs of voiceStates) {
+        if (vs.oldChannelId === currentChannelId && vs.channelId !== currentChannelId) {
+            someoneLeft = true;
+            break;
+        }
+    }
+    if (!someoneLeft) return;
+
+    const currentUserId = UserStore.getCurrentUser().id;
+    const states = VoiceStateStore.getVoiceStatesForChannel(currentChannelId);
+    for (const id in states) if (id !== currentUserId) return;
+
+    const guildId = ChannelStore.getChannel(currentChannelId)?.guild_id;
+    if (!guildId) return;
+
+    const next = getRandomVoiceChannel(guildId, currentChannelId);
+    if (next) joinVoiceChannel(next);
+}
+
+function handleTrigger(voiceStates: VoiceState[], currentChannelId: string) {
+    const idSet = getIdSet();
+    if (!idSet.size) return;
+
+    let triggerUsers: string[] | undefined;
+    for (const { userId, channelId, oldChannelId } of voiceStates) {
+        if (!idSet.has(userId)) continue;
+        if (!channelId || channelId !== currentChannelId || oldChannelId === currentChannelId) continue;
+        (triggerUsers ??= []).push(userId);
+    }
+    if (!triggerUsers) return;
+
+    const users = triggerUsers;
+    const name = users.map(id => UserStore.getUser(id)?.username ?? id).join(", ");
+    const disconnectedFrom = currentChannelId;
+    const guildId = ChannelStore.getChannel(disconnectedFrom)?.guild_id;
+
+    const doAction = () => {
+        if (settings.store.randomVoice && guildId) {
+            const randomId = getRandomVoiceChannel(guildId, disconnectedFrom);
+            if (randomId) {
+                joinVoiceChannel(randomId);
+                if (settings.store.showToasts)
+                    showToast({ text: `AutoDeco: moved to random channel ("${name}" joined)` });
+            } else {
+                FluxDispatcher.dispatch({ type: "VOICE_CHANNEL_SELECT", channelId: null });
+                if (settings.store.showToasts)
+                    showToast({ text: `AutoDeco: no suitable channel found, disconnected ("${name}" joined)` });
+            }
+        } else {
+            FluxDispatcher.dispatch({ type: "VOICE_CHANNEL_SELECT", channelId: null });
+            if (settings.store.showToasts)
+                showToast({ text: `AutoDeco: disconnected because "${name}" joined` });
+        }
+
+        if (settings.store.showNotifications)
+            showNotification({ title: "AutoDeco", body: `Disconnected: "${name}" joined your voice channel` });
+
+        if (settings.store.waitForSlot)
+            startWaiting(disconnectedFrom, users);
+    };
+
+    const delay = settings.store.randomVoice ? settings.store.rvDelay : 0;
+    if (delay > 0) {
+        if (pendingTimer) return;
+        pendingTimer = setTimeout(() => {
+            pendingTimer = undefined;
+            if (SelectedChannelStore.getVoiceChannelId() === disconnectedFrom) doAction();
+        }, delay);
+    } else {
+        doAction();
+    }
+}
+
 export default definePlugin({
     name: "AutoDeco",
     description: "Auto-disconnects you from voice when specific users join your channel. Includes RandomVoice (move to a filtered random channel) and WaitForSlot (rejoin when they leave).",
-    authors: [{ name: "x2b", id: 0n }, { name: "zfrancesck1", id: 456195985404592149n }],
+    authors: [{ name: "x2b", id: 0n }, { name: "zfrxncesck1", id: 456195985404592149n }],
     tags: ["Appearance", "Customisation"],
     enabledByDefault: false,
     dependencies: ["HeaderBarAPI"],
@@ -561,102 +747,36 @@ export default definePlugin({
 
     flux: {
         VOICE_STATE_UPDATES({ voiceStates }: { voiceStates: VoiceState[]; }) {
-            if (waitingChannelId) {
-                const target = waitingChannelId;
-                const targetChannel = ChannelStore.getChannel(target);
+            if (waitingChannelId) handleWait(voiceStates);
 
-                if (!targetChannel) {
-                    cancelWait();
-                } else {
-                    const states = VoiceStateStore.getVoiceStatesForChannel(target);
-                    const hasRoom = !targetChannel.userLimit || Object.keys(states).length < targetChannel.userLimit;
-                    const triggerLeft = [...waitingTriggerUsers].some(id => !states[id]);
-
-                    if (hasRoom && triggerLeft) {
-                        cancelWait();
-
-                        if (settings.store.waitNotificationSound) playAudio(WAIT_SOUND_URL);
-
-                        if (settings.store.waitAutoJoin) {
-                            joinVoiceChannel(target);
-                            if (settings.store.showToasts)
-                                showToast({ text: "WaitForSlot: slot available, rejoining!", variant: "success" });
-                        } else {
-                            showNotice(`A spot opened in #${targetChannel.name}!`, "Rejoin", () => {
-                                popNotice();
-                                joinVoiceChannel(target);
-                            });
-                        }
-                    }
-                }
-            }
+            let currentChannelId = SelectedChannelStore.getVoiceChannelId();
+            if (!currentChannelId) return;
 
             if (settings.store.rvLeaveEmpty && settings.store.randomVoice) {
-                const currentUserId = UserStore.getCurrentUser().id;
-                const myChannelId = VoiceStateStore.getVoiceStateForUser(currentUserId)?.channelId;
-                if (myChannelId) {
-                    const others = Object.values(VoiceStateStore.getVoiceStates() as Record<string, any>)
-                        .filter(vs => vs.channelId === myChannelId && vs.userId !== currentUserId);
-                    if (others.length === 0) {
-                        const guildId = ChannelStore.getChannel(myChannelId)?.guild_id;
-                        if (guildId) {
-                            const next = getRandomVoiceChannel(guildId, myChannelId);
-                            if (next) joinVoiceChannel(next);
-                        }
-                    }
-                }
+                handleLeaveEmpty(voiceStates, currentChannelId);
+                currentChannelId = SelectedChannelStore.getVoiceChannelId();
+                if (!currentChannelId) return;
             }
 
             if (!settings.store.enabled) return;
-            const ids = getIds();
-            if (!ids.length) return;
-            const currentChannelId = SelectedChannelStore.getVoiceChannelId();
-            if (!currentChannelId) return;
-
-            const triggerUsers: string[] = [];
-            for (const { userId, channelId, oldChannelId } of voiceStates) {
-                if (!ids.includes(userId)) continue;
-                if (!channelId || channelId !== currentChannelId || oldChannelId === currentChannelId) continue;
-                triggerUsers.push(userId);
-            }
-            if (!triggerUsers.length) return;
-
-            const name = triggerUsers.map(id => UserStore.getUser(id)?.username ?? id).join(", ");
-            const disconnectedFrom = currentChannelId;
-            const guildId = ChannelStore.getChannel(disconnectedFrom)?.guild_id;
-
-            const doAction = () => {
-                if (settings.store.randomVoice && guildId) {
-                    const randomId = getRandomVoiceChannel(guildId, disconnectedFrom);
-                    if (randomId) {
-                        joinVoiceChannel(randomId);
-                        if (settings.store.showToasts)
-                            showToast({ text: `AutoDeco: moved to random channel ("${name}" joined)` });
-                    } else {
-                        FluxDispatcher.dispatch({ type: "VOICE_CHANNEL_SELECT", channelId: null });
-                        if (settings.store.showToasts)
-                            showToast({ text: `AutoDeco: no suitable channel found, disconnected ("${name}" joined)` });
-                    }
-                } else {
-                    FluxDispatcher.dispatch({ type: "VOICE_CHANNEL_SELECT", channelId: null });
-                    if (settings.store.showToasts)
-                        showToast({ text: `AutoDeco: disconnected because "${name}" joined` });
-                }
-
-                if (settings.store.showNotifications)
-                    showNotification({ title: "AutoDeco", body: `Disconnected: "${name}" joined your voice channel` });
-
-                if (settings.store.waitForSlot)
-                    startWaiting(disconnectedFrom, triggerUsers);
-            };
-
-            const delay = settings.store.randomVoice ? settings.store.rvDelay : 0;
-            if (delay > 0) setTimeout(doAction, delay);
-            else doAction();
+            handleTrigger(voiceStates, currentChannelId);
         },
     },
 
     stop() {
+        if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingTimer = undefined;
+        }
+
+        if (cameraTimer) {
+            clearTimeout(cameraTimer);
+            cameraTimer = undefined;
+        }
+
+        idsRaw = "";
+        idsList = [];
+        idsSet = new Set();
         setIds([]);
         cancelWait();
     },

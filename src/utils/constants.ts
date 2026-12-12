@@ -732,6 +732,10 @@ export const Devs = /* #__PURE__*/ Object.freeze({
         id: 1352787303168344095n,
         github: "RoScripter999"
     },
+    BioTomateDE: {
+        name: "BioTomateDE",
+        id: 1383525574508679228n
+    },
     NiNoX: {
         name: "NiNoX",
         id: 123435354958200833n

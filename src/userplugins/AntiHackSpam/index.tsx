@@ -30,11 +30,11 @@ interface Embed { type?: string; url?: string; }
 interface Message {
     id: string;
     channel_id: string;
-    author: { id: string };
-    content: string;
-    attachments: Attachment[];
-    mentions: Mention[];
-    mention_everyone: boolean;
+    author?: { id: string };
+    content?: string;
+    attachments?: Attachment[];
+    mentions?: Mention[];
+    mention_everyone?: boolean;
     embeds?: Embed[];
 }
 interface SearchHit {
@@ -46,12 +46,28 @@ interface SearchHit {
     mentions?: Mention[];
     mention_everyone?: boolean;
 }
+interface LinkInfo { any: boolean; hit: boolean; }
+interface ChanRing { ring: Float64Array; head: number; count: number; last: number; }
 
 const GuildChannelStore    = findByPropsLazy("getChannels", "getDefaultChannel");
 const PrivateChannelsStore = findByPropsLazy("getSortedPrivateChannels");
 
 const DEF_BLACKLIST = "u.to";
 const DEF_WHITELIST = "discord.com,discord.gg,media.discordapp.net,tenor.com,giphy.com,store.steampowered.com,google.com,youtube.com,spotify.com,open.spotify.com";
+
+const CHAN_BUF_MAX     = 30;
+const PURGE_WINDOW     = 60_000;
+const BLOCK_TTL_MS     = 30_000;
+const BLOCK_PRUNE_SIZE = 256;
+const TRACK_LIMIT      = 128;
+const RING_STALE_MS    = 300_000;
+const SCAM_RETRY_MS    = 600_000;
+const URL_RE           = /https?:\/\/[^\s<>()[\]|*]+/gi;
+const TRAILING_RE      = /[._,;:!?'"~`]+$/;
+const DOT_END_RE       = /\.$/;
+const EVERYONE_RE      = /(?:^|\s)@(?:everyone|here)\b/;
+const NO_LINKS: LinkInfo = { any: false, hit: false };
+const EMPTY_SET: Set<string> = new Set();
 
 const settings = definePluginSettings({
     maxMessages: {
@@ -81,7 +97,7 @@ const settings = definePluginSettings({
     },
     minAttachmentsPerMessage: {
         type: OptionType.NUMBER,
-        description: "A message with this many attachments or more (default 3 = more than 2) is treated as spam-grade on its own, even with zero mentions - this is what lets image floods spread across many DMs/servers get caught, not just repeats in the same chat",
+        description: "A message with this many attachments or more (default 3 = more than 2) is treated as spam-grade on its own, even with zero mentions - this is what lets image floods spread across many DMs/servers get caught, not just repeats in the same chat. Set to 0 to disable",
         default: 3,
     },
     channelCooldownHours: {
@@ -128,6 +144,15 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Fetch the community Discord-AntiScam domain list and block links matching it (live + purge)",
         default: true,
+        onChange: (enabled: boolean) => {
+            if (enabled) {
+                refreshScamList(true);
+                return;
+            }
+
+            scamDomainSet = new Set();
+            scamListNextAttempt = 0;
+        },
     },
     scamListUrl: {
         type: OptionType.STRING,
@@ -161,17 +186,35 @@ const settings = definePluginSettings({
     },
 });
 
-const tsRings      = new Map<string, Float64Array>();
-const tsHeads      = new Map<string, number>();
-const tsCounts     = new Map<string, number>();
-let   cachedUid    = "";
-const blocked      = new Set<string>();
-const channelBuf   = new Map<string, string[]>();
-const channelPurge = new Map<string, number>();
-const channelCool  = new Map<string, number>();
+const channelRings      = new Map<string, ChanRing>();
+const channelBuf        = new Map<string, string[]>();
+const channelPurge      = new Map<string, number>();
+const channelCool       = new Map<string, number>();
 const recentChannelHits = new Map<string, number>();
-const CHAN_BUF_MAX = 30;
-const PURGE_WINDOW = 60_000;
+const blocked           = new Map<string, number>();
+const sweepingChannels  = new Set<string>();
+
+let epoch          = 0;
+let cachedUid      = "";
+let lastBlockPrune = 0;
+
+let cachedBlStr: string | null = null;
+let cachedWlStr: string | null = null;
+let cachedBlSet: Set<string>   = EMPTY_SET;
+let cachedWlSet: Set<string>   = EMPTY_SET;
+
+let scamDomainSet: Set<string> = EMPTY_SET;
+let scamListNextAttempt = 0;
+let scamListAttemptUrl  = "";
+let scamListFetching    = false;
+
+let abortPurge    = false;
+let purgeRunning  = false;
+let purgeDeleted  = 0;
+let purgeStatus   = "Ready.";
+let purgeListeners: Array<(status: string, deleted: number, done: boolean) => void> = [];
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 function getUid(): string {
     if (!cachedUid) cachedUid = UserStore.getCurrentUser()?.id ?? "";
@@ -194,10 +237,30 @@ function isCooled(cid: string): boolean {
     return false;
 }
 
+function trimState(now: number): void {
+    if (channelRings.size > TRACK_LIMIT) {
+        const stale = Math.max(RING_STALE_MS, settings.store.windowMs * 2);
+        for (const [cid, r] of channelRings) {
+            if (now - r.last > stale) {
+                channelRings.delete(cid);
+                channelBuf.delete(cid);
+            }
+        }
+    }
+
+    if (channelCool.size > TRACK_LIMIT)
+        for (const [cid, t] of channelCool) if (t <= now) channelCool.delete(cid);
+
+    if (channelPurge.size > TRACK_LIMIT)
+        for (const [cid, t] of channelPurge) if (t <= now) channelPurge.delete(cid);
+}
+
 function startPurge(cid: string): void {
-    channelPurge.set(cid, Date.now() + PURGE_WINDOW);
+    const now = Date.now();
+    channelPurge.set(cid, now + PURGE_WINDOW);
     const h = settings.store.channelCooldownHours;
-    if (h) channelCool.set(cid, Date.now() + PURGE_WINDOW + h * 3_600_000);
+    if (h > 0) channelCool.set(cid, now + PURGE_WINDOW + h * 3_600_000);
+    trimState(now);
 }
 
 function markGlobalHit(cid: string, now: number): number {
@@ -225,26 +288,25 @@ function flushBuf(cid: string): string[] {
 }
 
 function pushTsChan(cid: string, now: number): void {
-    if (!tsRings.has(cid)) {
-        tsRings.set(cid, new Float64Array(64));
-        tsHeads.set(cid, 0);
-        tsCounts.set(cid, 0);
+    let r = channelRings.get(cid);
+    if (!r) {
+        r = { ring: new Float64Array(64), head: 0, count: 0, last: now };
+        channelRings.set(cid, r);
     }
-    const ring = tsRings.get(cid)!;
-    const head = tsHeads.get(cid)!;
-    ring[head] = now;
-    tsHeads.set(cid, (head + 1) & 63);
-    tsCounts.set(cid, Math.min((tsCounts.get(cid) ?? 0) + 1, 64));
+    r.ring[r.head] = now;
+    r.head = (r.head + 1) & 63;
+    if (r.count < 64) r.count++;
+    r.last = now;
 }
 
 function countRecentChan(cid: string, now: number, windowMs: number): number {
-    const ring  = tsRings.get(cid);
-    const head  = tsHeads.get(cid) ?? 0;
-    const count = tsCounts.get(cid) ?? 0;
-    if (!ring) return 0;
+    const r = channelRings.get(cid);
+    if (!r) return 0;
     let n = 0;
-    for (let i = 0; i < count; i++)
-        if (now - ring[(head - 1 - i + 64) & 63] < windowMs) n++;
+    for (let i = 0; i < r.count; i++) {
+        if (now - r.ring[(r.head - 1 - i + 64) & 63] >= windowMs) break;
+        n++;
+    }
     return n;
 }
 
@@ -256,151 +318,233 @@ function toArr<T>(x: any): T[] {
     return [];
 }
 
-function effectiveMentions(msg: Message): number {
-    const uid   = getUid();
-    const users = toArr<Mention>(msg.mentions).filter(m => m.id !== uid).length;
-    const broad = (msg.mention_everyone || /@everyone|@here/.test(msg.content)) ? 1 : 0;
-    return users + broad;
+function countMentions(mentions: unknown, everyone: boolean | undefined, content: string): number {
+    const uid = getUid();
+    let n = 0;
+    for (const m of toArr<Mention>(mentions)) if (m.id !== uid) n++;
+    return everyone || EVERYONE_RE.test(content) ? n + 1 : n;
 }
 
-function makeDomainRe(raw: string): RegExp {
-    const parts = raw.split(",").map(s => s.trim().replace(/\./g, "\\.")).filter(Boolean);
-    if (!parts.length) return /(?!)/;
-    return new RegExp(`https?:\\/\\/[^\\s<>]*(?:${parts.join("|")})[^\\s<>]*`, "i");
-}
-
-let cachedBlRe: RegExp | null = null;
-let cachedWlRe: RegExp | null = null;
-let cachedBlStr = "";
-let cachedWlStr = "";
-
-function getBlRe(): RegExp {
-    if (cachedBlStr !== settings.store.blacklistDomains) {
-        cachedBlStr = settings.store.blacklistDomains;
-        cachedBlRe  = makeDomainRe(cachedBlStr);
+function parseDomains(raw: string): Set<string> {
+    const out = new Set<string>();
+    for (const part of (raw ?? "").split(",")) {
+        const d = part.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/[/?#].*$/, "").replace(/^\*?\./, "");
+        if (d) out.add(d);
     }
-    return cachedBlRe!;
+    return out;
 }
 
-function getWlRe(): RegExp {
-    if (cachedWlStr !== settings.store.whitelistDomains) {
-        cachedWlStr = settings.store.whitelistDomains;
-        cachedWlRe  = makeDomainRe(cachedWlStr);
+function getBlSet(): Set<string> {
+    const raw = settings.store.blacklistDomains ?? "";
+    if (raw !== cachedBlStr) {
+        cachedBlStr = raw;
+        cachedBlSet = parseDomains(raw);
     }
-    return cachedWlRe!;
+    return cachedBlSet;
 }
 
-let scamDomainSet: Set<string> = new Set();
-let scamListFetchedAt = 0;
-let scamListFetching  = false;
-
-async function refreshScamList(force = false): Promise<void> {
-    if (!settings.store.scamListEnabled) return;
-    if (scamListFetching) return;
-    const ttlMs = Math.max(1, settings.store.scamListRefreshHours) * 3_600_000;
-    if (!force && scamDomainSet.size && Date.now() - scamListFetchedAt < ttlMs) return;
-
-    scamListFetching = true;
-    try {
-        const res = await fetch(settings.store.scamListUrl);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (Array.isArray(data) && data.length) {
-            scamDomainSet    = new Set(data.map((d: unknown) => String(d).trim().toLowerCase()).filter(Boolean));
-            scamListFetchedAt = Date.now();
-        }
-    } catch { }
-    finally { scamListFetching = false; }
-}
-
-function extractHosts(content: string): string[] {
-    const urls = content.match(/https?:\/\/[^\s<>]+/gi) ?? [];
-    const hosts: string[] = [];
-    for (const u of urls) {
-        try { hosts.push(new URL(u).hostname.toLowerCase()); } catch { }
+function getWlSet(): Set<string> {
+    const raw = settings.store.whitelistDomains ?? "";
+    if (raw !== cachedWlStr) {
+        cachedWlStr = raw;
+        cachedWlSet = parseDomains(raw);
     }
-    return hosts;
+    return cachedWlSet;
 }
 
-function hostMatchesScamSet(host: string): boolean {
-    if (!scamDomainSet.size) return false;
-    const parts = host.split(".");
-    for (let i = 0; i < parts.length - 1; i++)
-        if (scamDomainSet.has(parts.slice(i).join("."))) return true;
+function hostInSet(host: string, set: ReadonlySet<string>): boolean {
+    if (!set.size) return false;
+    if (set.has(host)) return true;
+    let h = host;
+    for (let i = h.indexOf("."); i !== -1; i = h.indexOf(".")) {
+        h = h.slice(i + 1);
+        if (h.indexOf(".") === -1) return false;
+        if (set.has(h)) return true;
+    }
     return false;
 }
 
-function contentHasScamLink(content: string): boolean {
-    if (!content || !scamDomainSet.size) return false;
-    return extractHosts(content).some(hostMatchesScamSet);
+function getHost(url: string): string {
+    try {
+        return new URL(url.replace(TRAILING_RE, "")).hostname.replace(DOT_END_RE, "");
+    } catch {
+        return "";
+    }
 }
 
-function contentHasBlacklistedLink(content: string): boolean {
-    if (!content) return false;
-    const urls = content.match(/https?:\/\/[^\s<>]+/gi) ?? [];
-    return urls.some(u => getBlRe().test(u) && !getWlRe().test(u));
+function scanLinks(content: string | undefined, bl?: Set<string>, wl?: Set<string>): LinkInfo {
+    if (!content) return NO_LINKS;
+    const urls = content.match(URL_RE);
+    if (!urls) return NO_LINKS;
+
+    const blSet = bl ?? getBlSet();
+    const wlSet = wl ?? getWlSet();
+    let any = false;
+    let hit = false;
+
+    for (const url of urls) {
+        const host = getHost(url);
+        if (!host) {
+            any = true;
+        } else {
+            if (hostInSet(host, scamDomainSet)) hit = true;
+            if (!hostInSet(host, wlSet)) {
+                any = true;
+                if (hostInSet(host, blSet)) hit = true;
+            }
+        }
+        if (any && hit) break;
+    }
+
+    return { any, hit };
 }
 
-function contentHasAnyNonWhitelistedLink(content: string): boolean {
-    if (!content) return false;
-    const urls = content.match(/https?:\/\/[^\s<>]+/gi) ?? [];
-    return urls.some(u => !getWlRe().test(u));
-}
+async function refreshScamList(force = false): Promise<void> {
+    if (!settings.store.scamListEnabled || scamListFetching) return;
 
-function hasSuspiciousContent(msg: Message): boolean {
-    return toArr(msg.attachments).length > 0 || toArr<Embed>(msg.embeds).length > 0 || contentHasAnyNonWhitelistedLink(msg.content);
+    const url = settings.store.scamListUrl;
+    const now = Date.now();
+    if (!force && url === scamListAttemptUrl && now < scamListNextAttempt) return;
+
+    const ep = epoch;
+    scamListFetching    = true;
+    scamListAttemptUrl  = url;
+    scamListNextAttempt = now + SCAM_RETRY_MS;
+
+    try {
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (ep !== epoch || !Array.isArray(data) || !data.length) return;
+
+        const next = new Set<string>();
+        for (const d of data) {
+            const s = String(d).trim().toLowerCase();
+            if (s) next.add(s);
+        }
+
+        if (next.size) {
+            scamDomainSet       = next;
+            scamListNextAttempt = Date.now() + Math.max(1, settings.store.scamListRefreshHours) * 3_600_000;
+        }
+    } catch { }
+    finally { scamListFetching = false; }
 }
 
 function dispatchDelete(channelId: string, id: string): void {
     FluxDispatcher.dispatch({ type: "MESSAGE_DELETE", channelId, id });
 }
 
-async function deleteMessage(channelId: string, id: string): Promise<boolean> {
+function block(id: string): void {
+    const now = Date.now();
+    if (blocked.size > BLOCK_PRUNE_SIZE && now - lastBlockPrune > 5000) {
+        lastBlockPrune = now;
+        for (const [k, exp] of blocked) if (exp <= now) blocked.delete(k);
+    }
+    blocked.set(id, now + BLOCK_TTL_MS);
+}
+
+function isBlocked(id: string): boolean {
+    if (!blocked.size) return false;
+    const exp = blocked.get(id);
+    if (exp === undefined) return false;
+    if (exp > Date.now()) return true;
+    blocked.delete(id);
+    return false;
+}
+
+async function deleteMessage(channelId: string, id: string, ep: number): Promise<boolean> {
     for (let i = 0; i < 4; i++) {
+        if (ep !== epoch) return false;
         try {
             await RestAPI.del({ url: Constants.Endpoints.MESSAGE(channelId, id) });
             return true;
         } catch (e: any) {
-            if (e?.status === 429)
-                await new Promise<void>(r => setTimeout(r, ((e?.body?.retry_after ?? 1) * 1000) + 200));
+            if (e?.status === 404) return true;
+            if (e?.status === 429) await sleep(((e?.body?.retry_after ?? 1) * 1000) + 200);
             else return false;
         }
     }
     return false;
 }
 
-const idle: (cb: () => void) => void =
-    typeof requestIdleCallback !== "undefined" ? requestIdleCallback : cb => setTimeout(cb, 0);
+async function deleteBatch(cid: string, ids: string[], ep: number): Promise<void> {
+    for (const id of ids) {
+        if (ep !== epoch) return;
+        await deleteMessage(cid, id, ep);
+    }
+}
 
-const BLOCK_TTL_MS = 30_000;
+async function getMessages(cid: string, before: string | undefined, ep: number): Promise<SearchHit[] | null> {
+    const query: Record<string, string> = { limit: "100" };
+    if (before) query.before = before;
+
+    for (let i = 0; i < 3; i++) {
+        if (ep !== epoch) return null;
+        try {
+            const res = await RestAPI.get({ url: `/channels/${cid}/messages`, query });
+            return (res?.body ?? []) as SearchHit[];
+        } catch (e: any) {
+            if (e?.status === 429) await sleep(((e?.body?.retry_after ?? 1) * 1000) + 200);
+            else return null;
+        }
+    }
+    return null;
+}
 
 function blockIds(cid: string, ids: string[]): void {
+    const hide = settings.store.hideFromUI;
     for (const id of ids) {
-        blocked.add(id);
-        if (settings.store.hideFromUI) dispatchDelete(cid, id);
+        block(id);
+        if (hide) dispatchDelete(cid, id);
     }
-    if (settings.store.autoDelete)
-        for (const id of ids) idle(() => deleteMessage(cid, id));
-    setTimeout(() => { for (const id of ids) blocked.delete(id); }, BLOCK_TTL_MS);
+    if (settings.store.autoDelete) deleteBatch(cid, ids, epoch);
 }
 
-function historicalEffectiveMentions(m: SearchHit): number {
-    const uid   = getUid();
-    const users = toArr<Mention>(m.mentions).filter(x => x.id !== uid).length;
-    const broad = (m.mention_everyone || /@everyone|@here/.test(m.content ?? "")) ? 1 : 0;
-    return users + broad;
+function getSpamHashes(raw: string): string[] {
+    const out: string[] = [];
+    for (const s of (raw ?? "").split(",")) {
+        const t = s.trim();
+        if (t) out.push(t);
+    }
+    return out;
 }
 
-let sweepingChannels = new Set<string>();
+function urlHit(url: string, hashes: string[]): boolean {
+    if (!url) return false;
+    for (const h of hashes) if (url.includes(h)) return true;
+    return false;
+}
+
+function hasSpamAttachment(atts: Attachment[], hashes: string[]): boolean {
+    if (!hashes.length) return false;
+    for (const a of atts) if (urlHit(a.url, hashes) || urlHit(a.proxy_url ?? "", hashes)) return true;
+    return false;
+}
+
+function matchesSpam(m: SearchHit, hashes: string[], minAttach: number, bl: Set<string>, wl: Set<string>): boolean {
+    const atts = toArr<Attachment>(m.attachments);
+    if (minAttach > 0 && atts.length >= minAttach) return true;
+    if (hasSpamAttachment(atts, hashes)) return true;
+
+    const content = m.content ?? "";
+    const links = scanLinks(content, bl, wl);
+    if (links.hit) return true;
+    if (!atts.length && !links.any) return false;
+
+    return countMentions(m.mentions, m.mention_everyone, content) > 0;
+}
 
 async function autoSweepChannel(cid: string, excludeIds: string[]): Promise<void> {
-    if (!settings.store.autoCleanHistory) return;
-    if (sweepingChannels.has(cid)) return;
-    if (!RestAPI?.get) return;
+    if (!settings.store.autoCleanHistory || !settings.store.autoDelete) return;
+    if (sweepingChannels.has(cid) || !RestAPI?.get) return;
     sweepingChannels.add(cid);
 
+    const ep        = epoch;
     const uid       = getUid();
     const hashes    = getSpamHashes(settings.store.spamImageHashes);
+    const bl        = getBlSet();
+    const wl        = getWlSet();
     const exclude   = new Set(excludeIds);
     const maxP      = Math.max(1, settings.store.autoCleanPages);
     const delay     = settings.store.deleteCooldownMs;
@@ -409,84 +553,78 @@ async function autoSweepChannel(cid: string, excludeIds: string[]): Promise<void
     try {
         let before: string | undefined;
         for (let page = 0; page < maxP; page++) {
-            const q: Record<string, string> = { limit: "100" };
-            if (before) q.before = before;
+            if (ep !== epoch) return;
 
-            let res;
-            try { res = await RestAPI.get({ url: `/channels/${cid}/messages`, query: q }); }
-            catch { break; }
-
-            const msgs = (res?.body ?? []) as SearchHit[];
-            if (!msgs.length) break;
+            const msgs = await getMessages(cid, before, ep);
+            if (!msgs || !msgs.length) break;
             before = msgs[msgs.length - 1].id;
 
             for (const m of msgs) {
-                if (m.author?.id !== uid) continue;
-                if (exclude.has(m.id) || blocked.has(m.id)) continue;
+                if (ep !== epoch) return;
+                if (m.author?.id !== uid || exclude.has(m.id) || isBlocked(m.id)) continue;
+                if (!matchesSpam(m, hashes, minAttach, bl, wl)) continue;
 
-                const content     = m.content ?? "";
-                const attachCount = toArr<Attachment>(m.attachments).length;
-                const hasAttach   = attachCount > 0;
-                const hasLink     = contentHasAnyNonWhitelistedLink(content);
-                const manyImages  = attachCount >= minAttach;
-                const hasMentions = historicalEffectiveMentions(m) > 0;
-
-                const isMatch = hasSpamAttachment(m, hashes)
-                    || contentHasBlacklistedLink(content)
-                    || contentHasScamLink(content)
-                    || manyImages
-                    || ((hasAttach || hasLink) && hasMentions);
-
-                if (!isMatch) continue;
-
-                blocked.add(m.id);
-                dispatchDelete(m.channel_id, m.id);
-                idle(() => deleteMessage(m.channel_id, m.id));
+                block(m.id);
+                dispatchDelete(cid, m.id);
+                await deleteMessage(cid, m.id, ep);
                 await sleep(delay);
             }
 
             if (msgs.length < 100) break;
         }
-    } finally {
+    } catch { }
+    finally {
         sweepingChannels.delete(cid);
     }
 }
 
 function onMessage({ message: msg }: { message: Message }): void {
-    if (msg.author.id !== getUid()) return;
+    if (!msg?.author || msg.author.id !== getUid()) return;
 
-    if (contentHasBlacklistedLink(msg.content) || contentHasScamLink(msg.content)) {
-        blockIds(msg.channel_id, [msg.id]);
+    refreshScamList();
+
+    const cid     = msg.channel_id;
+    const content = msg.content ?? "";
+    const links   = scanLinks(content);
+
+    if (links.hit) {
+        blockIds(cid, [msg.id]);
         showToast({ text: "⚠️ Plugin: malicious/scam link removed.", variant: "critical" });
-        autoSweepChannel(msg.channel_id, [msg.id]);
+        autoSweepChannel(cid, [msg.id]);
         return;
     }
 
-    if (isPurging(msg.channel_id)) {
-        if (hasSuspiciousContent(msg)) {
-            blockIds(msg.channel_id, [msg.id]);
+    const atts   = toArr<Attachment>(msg.attachments);
+    const embeds = toArr<Embed>(msg.embeds);
+    const hasFile = atts.length > 0 || embeds.length > 0;
+
+    if (isPurging(cid)) {
+        if (hasFile || links.any) {
+            blockIds(cid, [msg.id]);
             showToast({ text: "⚠️ Plugin: purge mode active - message removed.", variant: "critical" });
         }
         return;
     }
 
-    if (isCooled(msg.channel_id)) return;
+    if (isCooled(cid)) return;
 
-    const eff         = effectiveMentions(msg);
-    const hasLink     = contentHasAnyNonWhitelistedLink(msg.content);
-    const attachCount = toArr(msg.attachments).length + toArr<Embed>(msg.embeds).length;
-    const hasFile     = attachCount > 0;
-    const hasSus      = hasLink || hasFile;
-    const manyImages  = attachCount >= settings.store.minAttachmentsPerMessage;
+    let imageEmbeds = 0;
+    for (const e of embeds) if (e.type === "image") imageEmbeds++;
+
+    const minAttach  = settings.store.minAttachmentsPerMessage;
+    const eff        = countMentions(msg.mentions, msg.mention_everyone, content);
+    const hasSus     = links.any || hasFile;
+    const manyImages = minAttach > 0 && atts.length + imageEmbeds >= minAttach;
+    const now        = Date.now();
 
     if (manyImages || (hasSus && eff > 0)) {
-        const distinctChannels = markGlobalHit(msg.channel_id, Date.now());
+        const distinctChannels = markGlobalHit(cid, now);
         if (distinctChannels >= settings.store.globalMinChannels) {
-            blockIds(msg.channel_id, [msg.id]);
+            blockIds(cid, [msg.id]);
             let swept = 0;
-            for (const cid of recentChannelHits.keys()) {
-                startPurge(cid);
-                if (swept < 5) { autoSweepChannel(cid, [msg.id]); swept++; }
+            for (const hitCid of recentChannelHits.keys()) {
+                startPurge(hitCid);
+                if (swept < 5) { autoSweepChannel(hitCid, [msg.id]); swept++; }
             }
             showToast({
                 text: `⚠️ Plugin: spam detected across ${distinctChannels} channels/DMs at once - your account is very likely hacked. Run a malware scan (Malwarebytes & AdwCleaner), change your password now even with 2FA on, and check other accounts on this PC.`,
@@ -499,50 +637,29 @@ function onMessage({ message: msg }: { message: Message }): void {
     if (settings.store.requireMentions && eff === 0 && !manyImages) return;
     if (settings.store.requireAttachmentsOrLinks && !hasSus) return;
 
-    const now = Date.now();
-    const alreadyBuffered = (channelBuf.get(msg.channel_id) ?? []).includes(msg.id);
-    if (!alreadyBuffered) {
-        bufferMsg(msg.channel_id, msg.id);
-        pushTsChan(msg.channel_id, now);
+    if (!channelBuf.get(cid)?.includes(msg.id)) {
+        bufferMsg(cid, msg.id);
+        pushTsChan(cid, now);
+        trimState(now);
     }
 
     const meetsThreshold = eff >= settings.store.minMentions &&
         (!settings.store.requireAttachmentsOrLinks || hasSus);
 
-    const meetsRateLimit = countRecentChan(msg.channel_id, now, settings.store.windowMs) >= settings.store.maxMessages;
+    const meetsRateLimit = countRecentChan(cid, now, settings.store.windowMs) >= settings.store.maxMessages;
 
     if (meetsThreshold || meetsRateLimit) {
-        const toDelete = flushBuf(msg.channel_id);
+        const toDelete = flushBuf(cid);
         if (!toDelete.includes(msg.id)) toDelete.push(msg.id);
-        blockIds(msg.channel_id, toDelete);
-        startPurge(msg.channel_id);
+        blockIds(cid, toDelete);
+        startPurge(cid);
         showToast({
             text: `⚠️ Plugin: blocked ${toDelete.length} spam message(s) - your account may be hacked. Run a malware scan (Malwarebytes and AdwCleaner), change your password now even with 2FA on, and check other accounts on this PC. This only blocks new spam, not messages sent before detection.`,
             variant: "critical"
         });
-        autoSweepChannel(msg.channel_id, toDelete);
+        autoSweepChannel(cid, toDelete);
     }
 }
-
-function getSpamHashes(raw: string): Set<string> {
-    return new Set(raw.split(",").map(s => s.trim()).filter(Boolean));
-}
-
-function urlHit(url: string, hashes: Set<string>): boolean {
-    for (const h of hashes) if (url.includes(h)) return true;
-    return false;
-}
-
-function hasSpamAttachment(msg: SearchHit, hashes: Set<string>): boolean {
-    return toArr<Attachment>(msg.attachments).some(a => urlHit(a.url, hashes) || urlHit(a.proxy_url ?? "", hashes));
-}
-
-const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
-let abortPurge    = false;
-let purgeRunning  = false;
-let purgeDeleted  = 0;
-let purgeStatus   = "Ready.";
-let purgeListeners: Array<(status: string, deleted: number, done: boolean) => void> = [];
 
 function notifyListeners(status: string, deleted: number, done: boolean): void {
     purgeStatus  = status;
@@ -558,95 +675,94 @@ async function purgeSpamMessages(
     scanGuilds: boolean,
 ): Promise<void> {
     if (purgeRunning) return;
+
+    const ep = epoch;
+    const stopped = () => abortPurge || ep !== epoch;
     abortPurge   = false;
     purgeRunning = true;
     purgeDeleted = 0;
-    await refreshScamList();
 
-    const uid      = getUid();
-    const hashes   = getSpamHashes(hashesRaw);
-    const delay    = settings.store.deleteCooldownMs;
-    const maxP     = settings.store.maxPagesPerChannel;
-    const blRe     = makeDomainRe(blacklistRaw);
-    const wlRe     = makeDomainRe(whitelistRaw);
-    const minAttach = settings.store.minAttachmentsPerMessage;
-
-    function hitsBl(content: string): boolean {
-        const urls = (content ?? "").match(/https?:\/\/[^\s<>]+/gi) ?? [];
-        return urls.some(u => blRe.test(u) && !wlRe.test(u));
-    }
-
+    const uid = getUid();
     if (!uid) {
         purgeRunning = false;
         notifyListeners("❌ Not logged in", 0, true);
         return;
     }
 
-    let deleted = 0, errors = 0;
-    const channelIds = new Set<string>();
+    let deleted = 0;
+    let errors  = 0;
 
-    if (scanDMs) {
-        try {
-            for (const c of (PrivateChannelsStore.getSortedPrivateChannels() ?? []) as { id: string }[])
-                channelIds.add(c.id);
-        } catch { }
-    }
+    try {
+        await refreshScamList();
 
-    if (scanGuilds) {
-        try {
-            for (const g of Object.values(GuildStore.getGuilds()) as { id: string }[]) {
-                if (abortPurge) break;
-                try {
-                    const chans = GuildChannelStore.getChannels(g.id);
-                    const selectable = (chans?.SELECTABLE ?? []) as { channel: { id: string } }[];
-                    for (const { channel } of selectable) channelIds.add(channel.id);
-                } catch { }
-            }
-        } catch { }
-    }
+        const hashes    = getSpamHashes(hashesRaw);
+        const bl        = parseDomains(blacklistRaw);
+        const wl        = parseDomains(whitelistRaw);
+        const delay     = settings.store.deleteCooldownMs;
+        const maxP      = Math.max(1, settings.store.maxPagesPerChannel);
+        const minAttach = settings.store.minAttachmentsPerMessage;
+        const channelIds = new Set<string>();
 
-    notifyListeners(`🔍 Scanning ${channelIds.size} channels…`, 0, false);
+        if (scanDMs) {
+            try {
+                for (const c of (PrivateChannelsStore.getSortedPrivateChannels() ?? []) as { id: string }[])
+                    channelIds.add(c.id);
+            } catch { }
+        }
 
-    for (const cid of channelIds) {
-        if (abortPurge) break;
-        try {
+        if (scanGuilds) {
+            try {
+                for (const g of Object.values(GuildStore.getGuilds()) as { id: string }[]) {
+                    try {
+                        const chans = GuildChannelStore.getChannels(g.id);
+                        const selectable = (chans?.SELECTABLE ?? []) as { channel: { id: string } }[];
+                        for (const { channel } of selectable) channelIds.add(channel.id);
+                    } catch { }
+                }
+            } catch { }
+        }
+
+        notifyListeners(`🔍 Scanning ${channelIds.size} channels…`, 0, false);
+
+        for (const cid of channelIds) {
+            if (stopped()) break;
+
             let before: string | undefined;
             for (let page = 0; page < maxP; page++) {
-                if (abortPurge) break;
-                const q: Record<string, string> = { limit: "100" };
-                if (before) q.before = before;
+                if (stopped()) break;
 
-                const res  = await RestAPI.get({ url: `/channels/${cid}/messages`, query: q });
-                const msgs = (res?.body ?? []) as SearchHit[];
+                const msgs = await getMessages(cid, before, ep);
+                if (!msgs) {
+                    if (!stopped()) errors++;
+                    break;
+                }
                 if (!msgs.length) break;
                 before = msgs[msgs.length - 1].id;
 
                 for (const m of msgs) {
-                    if (abortPurge) break;
-                    if (m.author?.id !== uid) continue;
-                    const attachCount = toArr<Attachment>(m.attachments).length;
-                    const hasAttach   = attachCount > 0;
-                    const hasLink     = contentHasAnyNonWhitelistedLink(m.content ?? "");
-                    const manyImages  = attachCount >= minAttach;
-                    const hasMentions = historicalEffectiveMentions(m) > 0;
-                    const isMatch = hasSpamAttachment(m, hashes)
-                        || hitsBl(m.content ?? "")
-                        || contentHasScamLink(m.content ?? "")
-                        || manyImages
-                        || ((hasAttach || hasLink) && hasMentions);
-                    if (!isMatch) continue;
-                    deleted++;
-                    notifyListeners(`🗑️ Deleting message ${deleted}…`, deleted, false);
-                    await deleteMessage(m.channel_id, m.id);
-                    dispatchDelete(m.channel_id, m.id);
+                    if (stopped()) break;
+                    if (m.author?.id !== uid || !matchesSpam(m, hashes, minAttach, bl, wl)) continue;
+
+                    if (await deleteMessage(cid, m.id, ep)) {
+                        deleted++;
+                        dispatchDelete(cid, m.id);
+                        notifyListeners(`🗑️ Deleted ${deleted} message(s)…`, deleted, false);
+                    } else if (!stopped()) {
+                        errors++;
+                    }
+
                     await sleep(delay);
                 }
 
                 if (msgs.length < 100) break;
                 await sleep(200);
             }
-        } catch { errors++; }
+        }
+    } catch {
+        errors++;
     }
+
+    if (ep !== epoch) return;
 
     purgeRunning = false;
     const finalMsg = abortPurge
@@ -681,7 +797,6 @@ function Toggle({ checked, onChange, disabled }: {
                 background: checked ? "var(--brand-experiment, #5865f2)" : "var(--background-modifier-accent, #4f545c)",
                 position: "relative",
                 flexShrink: 0,
-                transition: "background 150ms",
             }}>
                 <div style={{
                     position: "absolute",
@@ -691,7 +806,6 @@ function Toggle({ checked, onChange, disabled }: {
                     height: 16,
                     borderRadius: "50%",
                     background: "#fff",
-                    transition: "left 150ms",
                 }} />
             </div>
             <span style={{
@@ -860,7 +974,7 @@ function PurgeModal({ modalProps }: { modalProps: any; }): JSX.Element {
 export default definePlugin({
     name: "AntiHackSpam",
     description: "Blocks & deletes spam from hacked account (image floods + mass mentions). Includes bulk-purge tool.",
-    authors: [{ name: "zfrancesck1", id: 456195985404592149n }],
+    authors: [{ name: "zfrxncesck1", id: 456195985404592149n }],
     tags: ["Chat", "Privacy", "Utility"],
     enabledByDefault: false,
     settings,
@@ -905,9 +1019,7 @@ export default definePlugin({
     },
 
     shouldRender(msg: Message): boolean {
-        if (!msg?.id) return true;
-        if (msg.author?.id !== getUid()) return true;
-        return !blocked.has(msg.id);
+        return !msg?.id || !isBlocked(msg.id);
     },
 
     start() {
@@ -918,24 +1030,27 @@ export default definePlugin({
     },
 
     stop() {
+        epoch++;
         FluxDispatcher.unsubscribe("MESSAGE_CREATE", onMessage);
         FluxDispatcher.unsubscribe("MESSAGE_UPDATE", onMessage);
-        tsRings.clear();
-        tsHeads.clear();
-        tsCounts.clear();
-        cachedUid = "";
-        blocked.clear();
+        channelRings.clear();
         channelBuf.clear();
         channelPurge.clear();
         channelCool.clear();
         recentChannelHits.clear();
+        blocked.clear();
         sweepingChannels.clear();
+        cachedUid = "";
         abortPurge = true;
         purgeRunning = false;
+        purgeDeleted = 0;
+        purgeStatus = "Ready.";
         purgeListeners = [];
-        cachedBlRe = cachedWlRe = null;
-        cachedBlStr = cachedWlStr = "";
-        scamDomainSet = new Set();
-        scamListFetchedAt = 0;
+        cachedBlStr = cachedWlStr = null;
+        cachedBlSet = cachedWlSet = EMPTY_SET;
+        scamDomainSet = EMPTY_SET;
+        scamListNextAttempt = 0;
+        scamListAttemptUrl = "";
+        scamListFetching = false;
     },
 });
