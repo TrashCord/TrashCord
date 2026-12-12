@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { Button } from "@components/Button";
 import { Card } from "@components/Card";
 import { Flex } from "@components/Flex";
-import { Switch } from "@components/Switch";
-import { SelectOption } from "@vencord/discord-types";
-import { Button } from "@components/Button";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
+import { Switch } from "@components/Switch";
+import { SelectOption } from "@vencord/discord-types";
 import { openModalLazy, React, Select, Slider, TextInput, useEffect, useState } from "@webpack/common";
 
 import { MicrophoneSettingsModal } from "../../betterMicrophone.desktop/components";
@@ -99,7 +99,6 @@ export const ScreenshareSettingsModal = (props: ScreenshareSettingsModalProps) =
 
     const {
         currentProfile,
-        profiles,
         simpleMode,
         setVideoBitrateEnabled,
         setVideoCodec,
@@ -112,19 +111,11 @@ export const ScreenshareSettingsModal = (props: ScreenshareSettingsModalProps) =
         setResolutionEnabled,
         setVideoBitrate,
         setWidth,
-        setCurrentProfile,
-        getProfile,
-        saveProfile,
         setHdrEnabled,
-        setSimpleMode,
-        deleteProfile,
-        duplicateProfile,
-        getCurrentProfile,
-        getProfiles
+        setSimpleMode
     } = screenshareStore.use();
 
     const {
-        name,
         framerate,
         framerateEnabled,
         height,

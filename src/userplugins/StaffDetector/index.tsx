@@ -38,6 +38,7 @@ const currentChannelStaff = new Set<string>();
 const emptyIdSet = new Set<string>();
 const idSetCache = new Map<string, Set<string>>();
 let currentVoiceChannelId: string | null = null;
+let running = false;
 const SOUND_BASE_URL = "https://cdn.jsdelivr.net/gh/ImHisako/Illegalcord@main/src/illegalcordplugins/StaffDetector/sounds";
 
 const DEFAULT_SOUND_URLS = {
@@ -382,69 +383,54 @@ function parseIdSet(raw: string): Set<string> {
     return ids;
 }
 
-function shouldFlag(userId: string, guildId: string, staffRoleIds: Set<string>): boolean {
-    const excludedUsers = parseIdSet(settings.store.userExcludeIds);
-    if (excludedUsers.size > 0 && excludedUsers.has(userId)) return false;
-    if (settings.store.ignoreBots && UserStore.getUser(userId)?.bot) return false;
+function shouldFlag(userId: string, guildId: string, staffPermissions: bigint): boolean {
+    const { ignoreBots, userExcludeIds, userIncludeIds, serverFilterMode, serverIncludeIds, serverExcludeIds } = settings.store;
+    if (ignoreBots && UserStore.getUser(userId)?.bot) return false;
 
-    const includedUsers = parseIdSet(settings.store.userIncludeIds);
+    const excludedUsers = parseIdSet(userExcludeIds);
+    if (excludedUsers.size > 0 && excludedUsers.has(userId)) return false;
+
+    const includedUsers = parseIdSet(userIncludeIds);
     if (includedUsers.size > 0) return includedUsers.has(userId);
 
-    const mode = settings.store.serverFilterMode;
-    if (mode === "include") {
-        const includedServers = parseIdSet(settings.store.serverIncludeIds);
+    if (serverFilterMode === "include") {
+        const includedServers = parseIdSet(serverIncludeIds);
         if (includedServers.size > 0 && !includedServers.has(guildId)) return false;
-    } else if (mode === "exclude") {
-        const excludedServers = parseIdSet(settings.store.serverExcludeIds);
+    } else if (serverFilterMode === "exclude") {
+        const excludedServers = parseIdSet(serverExcludeIds);
         if (excludedServers.has(guildId)) return false;
     }
 
-    return isUserStaff(userId, guildId, staffRoleIds);
+    return isUserStaff(userId, guildId, staffPermissions);
 }
 
 function getStaffPermissionMask(): bigint {
+    const options = settings.store;
     let permissions = 0n;
     for (let i = 0; i < permChecks.length; i++) {
         const [key, permission] = permChecks[i];
-        if (settings.store[key]) permissions |= PermissionsBits[permission];
+        if (options[key]) permissions |= PermissionsBits[permission];
     }
     return permissions;
 }
 
-function getStaffRoleIds(guildId: string): Set<string> {
-    const staffPermissions = getStaffPermissionMask();
-    const staffRoleIds = new Set<string>();
-    if (staffPermissions === 0n) return staffRoleIds;
-
-    const roles = GuildRoleStore.getSortedRoles(guildId);
-    for (let i = 0; i < roles.length; i++) {
-        const role = roles[i];
-        if (!role?.id) continue;
-
-        const permissions = BigInt(role.permissions);
-        if ((permissions & PermissionsBits.ADMINISTRATOR) !== 0n || (permissions & staffPermissions) !== 0n) {
-            staffRoleIds.add(role.id);
-        }
-    }
-
-    return staffRoleIds;
-}
-
-function isUserStaff(userId: string, guildId: string, staffRoleIds: Set<string>): boolean {
+function isUserStaff(userId: string, guildId: string, staffPermissions: bigint): boolean {
     const guild = GuildStore.getGuild(guildId);
     if (!guild) return false;
 
     if (guild.ownerId === userId) return true;
-    if (staffRoleIds.has(guildId)) return true;
+    if (staffPermissions === 0n) return false;
+    staffPermissions |= PermissionsBits.ADMINISTRATOR;
+    const everyone = GuildRoleStore.getRole(guildId, guildId);
+    if (everyone && (BigInt(everyone.permissions) & staffPermissions) !== 0n) return true;
 
     const member = GuildMemberStore.getMember(guildId, userId);
-    if (!member?.roles?.length) {
-        if (settings.store.enableLogs) logger.info(`StaffDetector: no roles for ${userId} in ${guildId}`);
-        return false;
-    }
+    if (!member?.roles?.length) return false;
 
-    for (let i = 0; i < member.roles.length; i++)
-        if (staffRoleIds.has(member.roles[i])) return true;
+    for (let i = 0; i < member.roles.length; i++) {
+        const role = GuildRoleStore.getRole(guildId, member.roles[i]);
+        if (role && (BigInt(role.permissions) & staffPermissions) !== 0n) return true;
+    }
 
     return false;
 }
@@ -606,11 +592,11 @@ function getChannelContext(channelId: string): string {
     return "";
 }
 
-function notify(title: string, body: string, icon?: string): void {
+function notify(title: string, body: string, userId: string): void {
     if (settings.store.showToasts)
         showToast({ text: `${title}  ${body}` });
     if (settings.store.showNotifications)
-        showNotification({ title, body, icon, permanent: false, onClick: () => { } });
+        showNotification({ title, body, icon: getAvatarUrl(userId), permanent: false, onClick: () => { } });
 }
 
 const audioCache = new Map<string, HTMLAudioElement>();
@@ -641,7 +627,7 @@ function setCustomSoundSrc(dataKey: AudioDataKey, src: string | undefined): void
         return;
     }
     customSoundSrcs.set(dataKey, src);
-    getAudio(src);
+    refreshSounds();
 }
 
 async function loadCustomSound(dataKey: AudioDataKey): Promise<void> {
@@ -655,6 +641,7 @@ async function loadCustomSound(dataKey: AudioDataKey): Promise<void> {
         } else {
             src = await DataStore.get<string>(soundDbKeys[dataKey]);
         }
+        if (!running) return;
         if (src) {
             setCustomSoundSrc(dataKey, src);
         } else {
@@ -680,6 +667,20 @@ function preloadSounds(): void {
     if (!settings.store.enableSounds) return;
     getAudio(resolveSoundSrc(true));
     getAudio(resolveSoundSrc(false));
+}
+
+function releaseSounds(): void {
+    for (const audio of audioCache.values()) {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+    }
+    audioCache.clear();
+}
+
+function refreshSounds(): void {
+    if (running && currentVoiceChannelId) preloadSounds();
+    else releaseSounds();
 }
 
 function playSrc(src: string): void {
@@ -719,11 +720,11 @@ function scanChannelStaff(channelId: string, isInit: boolean): void {
     if (isInit) {
         currentChannelStaff.clear();
         const staffFound: string[] = [];
-        const staffRoleIds = getStaffRoleIds(channel.guild_id);
+        const staffPermissions = getStaffPermissionMask();
         for (let i = 0; i < userIds.length; i++) {
             const uid = userIds[i];
             if (uid === myUserId) continue;
-            if (shouldFlag(uid, channel.guild_id, staffRoleIds)) {
+            if (shouldFlag(uid, channel.guild_id, staffPermissions)) {
                 currentChannelStaff.add(uid);
                 staffFound.push(uid);
             }
@@ -734,11 +735,11 @@ function scanChannelStaff(channelId: string, isInit: boolean): void {
         if (staffFound.length === 1) {
             const name = getUsername(staffFound[0]);
             if (settings.store.enableLogs) logger.info(`StaffDetector: "${name}" already in VC - ${ctx}`);
-            notify("⚠️ StaffDetector:", `"${name}" already here - ${ctx}`, getAvatarUrl(staffFound[0]));
+            notify("⚠️ StaffDetector:", `"${name}" already here - ${ctx}`, staffFound[0]);
         } else {
             const names = staffFound.map(id => `"${getUsername(id)}"`).join(", ");
             if (settings.store.enableLogs) logger.info(`StaffDetector: ${staffFound.length} staff already in VC - ${ctx}`);
-            notify("⚠️ StaffDetector:", `${staffFound.length} staff: ${names} - ${ctx}`, getAvatarUrl(staffFound[0]));
+            notify("⚠️ StaffDetector:", `${staffFound.length} staff: ${names} - ${ctx}`, staffFound[0]);
         }
     }
 }
@@ -754,7 +755,8 @@ export default definePlugin({
     enabledByDefault: false,
     settings,
     start() {
-        void Promise.all([loadCustomSound("customJoinSoundData"), loadCustomSound("customLeaveSoundData")]).then(preloadSounds);
+        running = true;
+        void Promise.all([loadCustomSound("customJoinSoundData"), loadCustomSound("customLeaveSoundData")]).then(refreshSounds);
         const vcId: string | null = isVoiceConnected() ? (SelectedChannelStore.getVoiceChannelId?.() ?? null) : null;
         currentVoiceChannelId = vcId;
         if (vcId) scanChannelStaff(vcId, true);
@@ -765,10 +767,10 @@ export default definePlugin({
             if (channelId === currentVoiceChannelId) return;
             currentVoiceChannelId = channelId;
             currentChannelStaff.clear();
+            refreshSounds();
             if (!channelId) return;
             const channel = ChannelStore.getChannel(channelId);
             if (!channel?.guild_id) return;
-            preloadSounds();
             if (settings.store.enableLogs) {
                 logger.debug(`StaffDetector: joined VC ${channelId}`);
                 logVoiceChannelDetails(channelId);
@@ -781,6 +783,7 @@ export default definePlugin({
             if (liveChannelId !== currentVoiceChannelId && (!liveChannelId || isVoiceConnected())) {
                 currentVoiceChannelId = liveChannelId;
                 currentChannelStaff.clear();
+                refreshSounds();
                 if (liveChannelId) scanChannelStaff(liveChannelId, true);
                 return;
             }
@@ -796,7 +799,8 @@ export default definePlugin({
             if (!myUserId) return;
 
             let context: string | undefined;
-            let staffRoleIds: Set<string> | undefined;
+            let staffPermissions: bigint | undefined;
+            let soundIsJoin: boolean | undefined;
             for (let i = 0; i < voiceStates.length; i++) {
                 const { userId, channelId: nextChannelId, oldChannelId } = voiceStates[i];
                 if (userId === myUserId) continue;
@@ -806,14 +810,14 @@ export default definePlugin({
 
                 if (entered) {
                     if (currentChannelStaff.has(userId)) continue;
-                    staffRoleIds ??= getStaffRoleIds(guildId);
-                    if (!shouldFlag(userId, guildId, staffRoleIds)) continue;
+                    staffPermissions ??= getStaffPermissionMask();
+                    if (!shouldFlag(userId, guildId, staffPermissions)) continue;
                     currentChannelStaff.add(userId);
                     const name = getUsername(userId);
                     context ??= getChannelContext(channelId);
                     if (settings.store.enableLogs) logger.info(`StaffDetector: "${name}" joined - ${context}`);
-                    playStaffSound(true);
-                    notify("🚨 StaffDetector:", `"${name}" joined - ${context}`, getAvatarUrl(userId));
+                    soundIsJoin = true;
+                    notify("🚨 StaffDetector:", `"${name}" joined - ${context}`, userId);
                     continue;
                 }
 
@@ -824,18 +828,20 @@ export default definePlugin({
                     const remaining = currentChannelStaff.size;
                     const suffix = remaining > 0 ? ` - ${remaining} staff remaining` : " - No staff remaining";
                     if (settings.store.enableLogs) logger.info(`StaffDetector: "${name}" left - ${context} (${remaining} remaining)`);
-                    playStaffSound(false);
-                    notify("✅ StaffDetector:", `"${name}" left - ${context}${suffix}`, getAvatarUrl(userId));
+                    soundIsJoin ??= false;
+                    notify("✅ StaffDetector:", `"${name}" left - ${context}${suffix}`, userId);
                 }
             }
+            if (soundIsJoin !== undefined) playStaffSound(soundIsJoin);
         },
     },
 
     stop() {
+        running = false;
         currentChannelStaff.clear();
         currentVoiceChannelId = null;
         idSetCache.clear();
-        audioCache.clear();
+        releaseSounds();
         customSoundSrcs.clear();
     },
 });
