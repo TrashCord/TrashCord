@@ -28,7 +28,7 @@ export function DonateButton({
     variant = "none",
     ...props
 }: Partial<ButtonProps> & { equicord?: boolean; }) {
-    const link = equicord ? "https://github.com/TrashCord/TrashCord" : "https://github.com/sponsors/Vendicated";
+    const link = equicord ? "https://github.com/sponsors/zFry1" : "https://github.com/sponsors/Vendicated";
     return (
         <Button
             size="medium"
