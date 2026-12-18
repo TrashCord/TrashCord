@@ -1397,6 +1397,10 @@ export const EquicordDevs = Object.freeze({
         name: "greyxp1",
         id: 1233920168196046892n
     },
+    rusk: {
+        name: "rusk",
+        id: 1143039379317719121n
+    }
 } satisfies Record<string, Dev>);
 
 export const TrashCordDevs = /* #__PURE__*/ Object.freeze({
