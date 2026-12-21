@@ -1,29 +1,29 @@
-import "./settings.css";
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
-import { PlainSettings } from "@api/Settings";
 import { Button } from "@components/Button";
 import { Card } from "@components/Card";
 import { Divider } from "@components/Divider";
 import { Flex } from "@components/Flex";
 import { Heading } from "@components/Heading";
 import { PlusIcon } from "@components/Icons";
-import { Paragraph } from "@components/Paragraph";
 import { resolveError } from "@components/settings/tabs/plugins/components/Common";
 import { debounce } from "@shared/debounce";
-import { classNameFactory } from "@utils/css";
 import { confirmAction } from "@utils/discord";
 import { ActivityType } from "@vencord/discord-types/enums";
-import { Select, TextInput, useState } from "@webpack/common";
+import { Select, TextInput, useEffect, useState } from "@webpack/common";
 
-import { ActivityPreview, refresh, RpcProfile, selectedProfile, selectProfile, settings, tick, TimestampMode } from ".";
-
-const cl = classNameFactory("vc-rotatorRPC-settings-");
+import { ActivityPreview, refresh, RpcProfile, selectedProfile, selectProfile, settings, source, tick, TimestampMode, writeSource } from ".";
 
 type SettingsKey = keyof RpcProfile;
 
 interface TextOption<T> {
     settingsKey: SettingsKey;
     label: string;
+    hint?: string;
     disabled?: boolean;
     transform?: (value: string) => T;
     isValid?: (value: T) => true | string;
@@ -35,6 +35,13 @@ interface SelectOption<T> {
     disabled?: boolean;
     options: { label: string; value: T; default?: boolean; }[];
 }
+
+const column: React.CSSProperties = { display: "flex", flexDirection: "column", gap: "0.6em" };
+const pair: React.CSSProperties = { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.6em", width: "100%", alignItems: "start" };
+const hintStyle: React.CSSProperties = { color: "var(--text-muted)", fontSize: "0.85em" };
+
+const noop = () => { };
+let rerender = noop;
 
 const makeValidator = (maxLength: number, isRequired = false) => (value: string) => {
     if (isRequired && !value) return "This field is required.";
@@ -53,9 +60,8 @@ const updateRPC = debounce(() => refresh());
 
 function editProfile(changes: Partial<RpcProfile>) {
     const selected = selectedProfile()!;
-    settings.store.profiles = settings.plain.profiles!.map(profile =>
-        profile.id === selected.id ? { ...profile, ...changes } : profile
-    );
+    writeSource({ profiles: source().profiles!.map(p => p.id === selected.id ? { ...p, ...changes } : p) });
+    rerender();
     updateRPC();
 }
 
@@ -75,6 +81,12 @@ function isNumberValid(value: number) {
     return true;
 }
 
+function isSecondsValid(value: number) {
+    if (isNaN(value)) return "Must be a number.";
+    if (value !== 0 && value < 5) return "Minimum is 5 seconds (0 = use the default interval).";
+    return true;
+}
+
 function isUrlValid(value: string) {
     if (value && !/^https?:\/\/.+/.test(value)) return "Must be a valid URL.";
     return true;
@@ -87,29 +99,18 @@ function isImageKeyValid(value: string) {
     return true;
 }
 
-function importCustomRPC() {
-    const source: RpcProfile[] = PlainSettings.plugins.CustomRPC?.profiles ?? [];
-    const own = settings.plain.profiles ?? [];
-    const ids = new Set(own.map(p => p.id));
-    const added = source.filter(p => !ids.has(p.id));
-    if (!added.length) return;
-    settings.store.profiles = [...own, ...added.map(p => ({ ...p }))];
-    if (!settings.plain.selectedProfileId) settings.store.selectedProfileId = added[0].id;
-    refresh();
-}
-
 function PairSetting<T>(props: { data: [TextOption<T>, TextOption<T>]; }) {
     const [left, right] = props.data;
 
     return (
-        <div className={cl("pair")}>
+        <div style={pair}>
             <SingleSetting {...left} />
             <SingleSetting {...right} />
         </div>
     );
 }
 
-function SingleSetting<T>({ settingsKey, label, disabled, isValid, transform }: TextOption<T>) {
+function SingleSetting<T>({ settingsKey, label, hint, disabled, isValid, transform }: TextOption<T>) {
     const [state, setState] = useState(selectedProfile()![settingsKey] ?? "");
     const [error, setError] = useState<string | null>(null);
 
@@ -127,7 +128,7 @@ function SingleSetting<T>({ settingsKey, label, disabled, isValid, transform }: 
     }
 
     return (
-        <div className={cl("single", { disabled })}>
+        <div style={{ display: "grid", gap: "0.4em", opacity: disabled ? 0.5 : 1, cursor: disabled ? "not-allowed" : undefined }}>
             <Heading>{label}</Heading>
             <TextInput
                 type="text"
@@ -136,14 +137,15 @@ function SingleSetting<T>({ settingsKey, label, disabled, isValid, transform }: 
                 onChange={handleChange}
                 disabled={disabled}
             />
-            {error && <Paragraph className={cl("error")}>{error}</Paragraph>}
+            {hint && <div style={hintStyle}>{hint}</div>}
+            {error && <div style={{ color: "var(--text-feedback-critical)" }}>{error}</div>}
         </div>
     );
 }
 
 function SelectSetting<T>({ settingsKey, label, options, disabled }: SelectOption<T>) {
     return (
-        <div className={cl("single", { disabled })}>
+        <div style={{ display: "grid", gap: "0.4em", opacity: disabled ? 0.5 : 1, cursor: disabled ? "not-allowed" : undefined }}>
             <Heading>{label}</Heading>
             <Select
                 placeholder="Select an option"
@@ -161,14 +163,30 @@ function SelectSetting<T>({ settingsKey, label, options, disabled }: SelectOptio
     );
 }
 
+function Section({ title, hint }: { title: string; hint?: string; }) {
+    return (
+        <div style={{ display: "grid", gap: "0.2em", marginTop: "0.4em" }}>
+            <Heading tag="h3" weight="bold">{title}</Heading>
+            {hint && <div style={hintStyle}>{hint}</div>}
+        </div>
+    );
+}
+
 export function RPCSettings() {
-    const { profiles = [] } = settings.use(["profiles", "selectedProfileId"]);
+    const [, setCount] = useState(0);
+    rerender = () => setCount(n => n + 1);
+    useEffect(() => () => { rerender = noop; }, []);
+
+    const { syncCustomRPC } = settings.use(["syncCustomRPC"]);
+    const { profiles = [] } = source();
     const profile = selectedProfile();
+    const inRotation = profiles.filter(p => p.appName && !p.skip).length;
 
     function addProfile() {
         const id = crypto.randomUUID();
-        settings.store.profiles = [...(settings.plain.profiles ?? []), { id, label: "New profile" }];
+        writeSource({ profiles: [...(source().profiles ?? []), { id, label: "New profile" }] });
         selectProfile(id);
+        rerender();
     }
 
     function deleteProfile(target: RpcProfile) {
@@ -177,25 +195,32 @@ export function RPCSettings() {
             subtitle: `Delete "${target.label}"?`,
             confirmText: "Delete",
             onConfirm() {
-                settings.store.profiles = settings.plain.profiles!.filter(p => p.id !== target.id);
-                settings.store.selectedProfileId = selectedProfile()?.id;
+                writeSource({ profiles: source().profiles!.filter(p => p.id !== target.id) });
+                writeSource({ selectedProfileId: selectedProfile()?.id });
                 refresh();
+                rerender();
             }
         });
     }
 
     return (
-        <div className={cl("root")}>
+        <div style={column}>
+            <div style={hintStyle}>
+                {syncCustomRPC
+                    ? "Profiles are shared with CustomRPC: every change made here also updates CustomRPC."
+                    : "Profiles are stored only in this plugin."}
+                {` ${inRotation} of ${profiles.length} profiles in rotation.`}
+            </div>
+
             <Flex gap=".5em">
-                <Button variant="secondary" onClick={importCustomRPC}>Import from CustomRPC</Button>
                 <Button variant="secondary" onClick={tick}>Next profile now</Button>
             </Flex>
 
-            <Heading>Profile</Heading>
+            <Section title="Profile" hint="Pick the profile to edit, or add a new one." />
             <Select
                 placeholder="Select a profile"
                 options={[
-                    ...profiles.map(p => ({ label: (p.label || "Unnamed profile") + (p.skip ? " (excluded)" : ""), value: p.id })),
+                    ...profiles.map(p => ({ label: (p.label || "Unnamed profile") + (p.skip ? " (skipped)" : ""), value: p.id })),
                     { label: "Add profile", value: "add" }
                 ]}
                 renderOptionLabel={({ label, value }) => value === "add"
@@ -207,34 +232,47 @@ export function RPCSettings() {
                         addProfile();
                     } else {
                         selectProfile(id);
+                        rerender();
                     }
                 }}
                 isSelected={id => id === profile?.id}
                 serialize={id => id}
                 closeOnSelect
             />
+
             {profile && (
-                <Card key={profile.id} className={cl("root")} defaultPadding>
-                    <Heading>Profile name</Heading>
-                    <TextInput value={profile.label} onChange={label => editProfile({ label })} />
+                <Card key={profile.id} defaultPadding>
+                    <div style={column}>
+                        <Heading>Profile name</Heading>
+                        <TextInput value={profile.label} onChange={label => editProfile({ label })} />
 
-                    <Button variant={profile.skip ? "secondary" : "primary"} onClick={() => editProfile({ skip: !profile.skip })}>
-                        {profile.skip ? "Excluded from rotation" : "In rotation"}
-                    </Button>
+                        <Section title="Rotation" hint="Choose if this profile takes part in the rotation and for how long." />
+                        <div style={pair}>
+                            <div style={{ display: "grid", gap: "0.4em" }}>
+                                <Heading>In rotation</Heading>
+                                <Button variant={profile.skip ? "secondary" : "primary"} onClick={() => editProfile({ skip: !profile.skip })}>
+                                    {profile.skip ? "Skipped (click to include)" : "Included (click to skip)"}
+                                </Button>
+                            </div>
+                            <SingleSetting
+                                settingsKey="seconds"
+                                label="Show for (seconds)"
+                                hint="0 = use the default interval, minimum 5"
+                                transform={parseNumber}
+                                isValid={isSecondsValid}
+                            />
+                        </div>
 
-                    <SingleSetting
-                        settingsKey="seconds"
-                        label="Duration in seconds (0 = default interval)"
-                        transform={parseNumber}
-                        isValid={isNumberValid}
-                    />
+                        <Section title="Preview" />
+                        <ActivityPreview profile={profile} />
 
-                    <ActivityPreview profile={profile} />
-                    <ActivityEditor profile={profile} />
+                        <ActivityEditor profile={profile} />
 
-                    <Button variant="dangerSecondary" onClick={() => deleteProfile(profile)}>
-                        Delete profile
-                    </Button>
+                        <Divider />
+                        <Button variant="dangerSecondary" onClick={() => deleteProfile(profile)}>
+                            Delete profile
+                        </Button>
+                    </div>
                 </Card>
             )}
         </div>
@@ -243,7 +281,8 @@ export function RPCSettings() {
 
 function ActivityEditor({ profile: s }: { profile: RpcProfile; }) {
     return (
-        <div className={cl("root")}>
+        <div style={column}>
+            <Section title="Activity" hint="What other people see: type, app name and the two text lines." />
             <SelectSetting
                 settingsKey="type"
                 label="Activity Type"
@@ -258,7 +297,7 @@ function ActivityEditor({ profile: s }: { profile: RpcProfile; }) {
 
             <PairSetting data={[
                 { settingsKey: "appID", label: "Application ID (optional)", isValid: isAppIdValid },
-                { settingsKey: "appName", label: "Application Name", isValid: makeValidator(128, true) },
+                { settingsKey: "appName", label: "Application Name", hint: "Required: profiles without a name are never shown", isValid: makeValidator(128, true) },
             ]} />
 
             <PairSetting data={[
@@ -273,7 +312,8 @@ function ActivityEditor({ profile: s }: { profile: RpcProfile; }) {
 
             <SingleSetting
                 settingsKey="streamLink"
-                label="Stream Link (Twitch or YouTube, only if activity type is Streaming)"
+                label="Stream Link"
+                hint="Twitch or YouTube link, only used when the type is Streaming"
                 disabled={s.type !== ActivityType.STREAMING}
                 isValid={isStreamLinkValid}
             />
@@ -296,6 +336,7 @@ function ActivityEditor({ profile: s }: { profile: RpcProfile; }) {
             ]} />
 
             <Divider />
+            <Section title="Images" hint="Use a direct image link (for example i.imgur.com) or an asset key of your application." />
 
             <PairSetting data={[
                 { settingsKey: "imageBig", label: "Large Image URL/Key", isValid: isImageKeyValid },
@@ -310,24 +351,26 @@ function ActivityEditor({ profile: s }: { profile: RpcProfile; }) {
             <SingleSetting settingsKey="imageSmallURL" label="Small Image clickable URL" isValid={isUrlValid} />
 
             <Divider />
+            <Section title="Buttons" hint="Up to two buttons, text maximum 31 characters." />
 
             <PairSetting data={[
-                { settingsKey: "buttonOneText", label: "Button1 Text", isValid: makeValidator(31) },
-                { settingsKey: "buttonOneURL", label: "Button1 URL", isValid: isUrlValid },
+                { settingsKey: "buttonOneText", label: "Button 1 Text", isValid: makeValidator(31) },
+                { settingsKey: "buttonOneURL", label: "Button 1 URL", isValid: isUrlValid },
             ]} />
             <PairSetting data={[
-                { settingsKey: "buttonTwoText", label: "Button2 Text", isValid: makeValidator(31) },
-                { settingsKey: "buttonTwoURL", label: "Button2 URL", isValid: isUrlValid },
+                { settingsKey: "buttonTwoText", label: "Button 2 Text", isValid: makeValidator(31) },
+                { settingsKey: "buttonTwoURL", label: "Button 2 URL", isValid: isUrlValid },
             ]} />
 
             <Divider />
+            <Section title="Timestamp" hint="The elapsed or remaining time shown under the activity." />
 
             <SelectSetting
                 settingsKey="timestampMode"
                 label="Timestamp Mode"
                 options={[
                     { label: "None", value: TimestampMode.NONE, default: true },
-                    { label: "Since profile became active", value: TimestampMode.NOW },
+                    { label: "Since this profile became active", value: TimestampMode.NOW },
                     { label: "Same as your current time (not reset after 24h)", value: TimestampMode.TIME },
                     { label: "Custom", value: TimestampMode.CUSTOM }
                 ]}

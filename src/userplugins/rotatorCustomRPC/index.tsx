@@ -1,11 +1,18 @@
+/*
+ * TrashCord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import { isPluginEnabled, plugins, startPlugin, stopPlugin } from "@api/PluginManager";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, PlainSettings, Settings } from "@api/Settings";
 import { getUserSettingLazy } from "@api/UserSettings";
 import { Button } from "@components/Button";
 import { Card } from "@components/Card";
 import { Flex } from "@components/Flex";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
+import { openPluginModal } from "@components/settings/tabs/plugins/PluginModal";
 import { isTruthy } from "@utils/guards";
 import { useAwaiter } from "@utils/react";
 import definePlugin, { OptionType } from "@utils/types";
@@ -20,12 +27,13 @@ const useProfileThemeStyle = findByCodeLazy("profileThemeStyle:", "--profile-gra
 const ActivityView = findComponentByCodeLazy(".party?(0", "USER_PROFILE_ACTIVITY");
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 
-const SOCKET = "RotatorCustomRPC";
+const SOCKET = "CustomRPC";
 const assets = new Map<string, string>();
 
 let timer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
 let lastId: string | undefined;
+let nextId: string | undefined;
 let active = false;
 let stoppedCustom = false;
 
@@ -69,57 +77,73 @@ export interface RpcProfile extends ActivityConfig {
     seconds?: number;
 }
 
+interface Source {
+    profiles?: RpcProfile[];
+    selectedProfileId?: string;
+}
+
 export const settings = definePluginSettings({
     enablePresence: {
         type: OptionType.BOOLEAN,
-        description: "Show the presence",
+        description: "Show my Rich Presence",
         default: true,
         onChange: () => { refresh(); }
     },
     rotate: {
         type: OptionType.BOOLEAN,
-        description: "Rotate between profiles automatically (off shows only the selected profile)",
+        description: "Rotate profiles automatically (off = only the selected profile is shown)",
         default: true,
         onChange: () => { refresh(); }
     },
     randomize: {
         type: OptionType.BOOLEAN,
-        description: "Random order (never repeats the previous profile)",
+        description: "Random order (never the same profile twice in a row)",
         default: false
     },
     intervalSeconds: {
         type: OptionType.NUMBER,
-        description: "Default seconds between rotations (minimum 5)",
+        description: "Seconds each profile stays visible (minimum 5)",
         default: 60,
+        isValid: (value: number) => value >= 5 || "Minimum is 5 seconds.",
         onChange: () => { schedule(); }
     },
-    keepCustomRPC: {
+    syncCustomRPC: {
         type: OptionType.BOOLEAN,
-        description: "Keep CustomRPC running alongside this plugin (two activities at once)",
-        default: false,
-        onChange: () => { if (active) applyReplace(); }
+        description: "Use the CustomRPC profiles, always in sync (off = separate profiles stored only here)",
+        default: true,
+        onChange: () => { refresh(); }
+    },
+    showInToolbox: {
+        type: OptionType.BOOLEAN,
+        description: "Show the Rotator RPC controls in the toolbox menu",
+        default: true
     },
     config: {
         type: OptionType.COMPONENT,
         component: RPCSettings
     }
-}).withPrivateSettings<{
-    profiles?: RpcProfile[];
-    selectedProfileId?: string;
-}>();
+}).withPrivateSettings<Source>();
+
+export function source(): Source {
+    return (settings.store.syncCustomRPC ? PlainSettings.plugins.CustomRPC : settings.plain) ?? {};
+}
+
+export function writeSource(changes: Source) {
+    Object.assign(settings.store.syncCustomRPC ? Settings.plugins.CustomRPC : settings.store, changes);
+}
 
 export function selectedProfile() {
-    const { profiles, selectedProfileId } = settings.plain;
+    const { profiles, selectedProfileId } = source();
     return profiles?.find(profile => profile.id === selectedProfileId) ?? profiles?.[0];
 }
 
 export function selectProfile(id: string | undefined) {
-    settings.store.selectedProfileId = id;
+    writeSource({ selectedProfileId: id });
     if (!settings.store.rotate) refresh();
 }
 
 function pool() {
-    return (settings.plain.profiles ?? []).filter(p => p.appName && !p.skip);
+    return (source().profiles ?? []).filter(p => p.appName && !p.skip);
 }
 
 function pick(list: RpcProfile[]) {
@@ -136,7 +160,10 @@ async function resolveAsset(appId: string, key: string) {
     let value = assets.get(cacheKey);
     if (!value) {
         value = (await ApplicationAssetUtils.fetchAssetIds(appId, [key]))[0];
-        if (value) assets.set(cacheKey, value);
+        if (value) {
+            if (assets.size >= 64) assets.clear();
+            assets.set(cacheKey, value);
+        }
     }
     return value;
 }
@@ -248,16 +275,20 @@ function schedule() {
     if (!active || !s.enablePresence || !s.rotate) return;
     const list = pool();
     if (list.length < 2) return;
+    const next = pick(list);
+    nextId = next.id;
+    createActivity(next).catch(() => { });
     const cur = list.find(p => p.id === lastId);
-    const sec = Math.max(5, cur?.seconds || Number(s.intervalSeconds) || 60);
-    timer = setTimeout(tick, sec * 1000);
+    timer = setTimeout(tick, Math.max(5, cur?.seconds || Number(s.intervalSeconds) || 60) * 1000);
 }
 
 export function tick() {
     const s = settings.store;
     if (!active || !s.enablePresence || !s.rotate) return;
-    const next = pick(pool());
+    const list = pool();
+    const next = list.find(p => p.id === nextId) ?? pick(list);
     lastId = next?.id;
+    nextId = undefined;
     void publish(next);
     schedule();
 }
@@ -265,9 +296,10 @@ export function tick() {
 export function refresh() {
     if (!active) return;
     const s = settings.store;
+    clearTimeout(timer);
+    timer = undefined;
+    nextId = undefined;
     if (!s.enablePresence) {
-        clearTimeout(timer);
-        timer = undefined;
         void publish();
         return;
     }
@@ -279,22 +311,18 @@ export function refresh() {
     schedule();
 }
 
-function restoreCustom() {
-    if (!stoppedCustom) return;
-    stoppedCustom = false;
-    if (isPluginEnabled("CustomRPC")) startPlugin(plugins.CustomRPC);
-}
-
-function applyReplace() {
-    if (settings.store.keepCustomRPC) {
-        restoreCustom();
-        return;
-    }
+function takeOver() {
     const custom = plugins.CustomRPC;
     if (custom?.started) {
         stoppedCustom = true;
         stopPlugin(custom);
     }
+}
+
+function giveBack() {
+    if (!stoppedCustom) return;
+    stoppedCustom = false;
+    if (isPluginEnabled("CustomRPC")) startPlugin(plugins.CustomRPC);
 }
 
 export function ActivityPreview({ profile }: { profile: RpcProfile; }) {
@@ -313,7 +341,7 @@ export function ActivityPreview({ profile }: { profile: RpcProfile; }) {
 
 export default definePlugin({
     name: "RotatorCustomRPC",
-    description: "Rotates between multiple custom Rich Presence profiles automatically, with per-profile duration, random order and optional coexistence with CustomRPC",
+    description: "Replaces CustomRPC with an automatic rotator: cycles through your CustomRPC profiles (kept in sync) with per-profile duration and random order",
     tags: ["Activity", "Customisation"],
     authors: [{ name: "zfrancesck1", id: 456195985404592149n }],
     dependencies: ["UserSettingsAPI"],
@@ -321,7 +349,9 @@ export default definePlugin({
     settings,
 
     toolboxActions() {
-        const { enablePresence, rotate } = settings.use(["enablePresence", "rotate"]);
+        const { enablePresence, rotate, showInToolbox } = settings.use(["enablePresence", "rotate", "showInToolbox"]);
+
+        if (!showInToolbox) return null;
 
         return (
             <Menu.MenuGroup>
@@ -348,13 +378,18 @@ export default definePlugin({
                     label="Next RPC profile"
                     action={tick}
                 />
+                <Menu.MenuItem
+                    id="rotator-rpc-settings"
+                    label="Rotator RPC settings"
+                    action={() => openPluginModal(plugins.RotatorCustomRPC)}
+                />
             </Menu.MenuGroup>
         );
     },
 
     start() {
         active = true;
-        applyReplace();
+        takeOver();
         refresh();
     },
 
@@ -364,22 +399,20 @@ export default definePlugin({
         timer = undefined;
         ++revision;
         lastId = undefined;
+        nextId = undefined;
         assets.clear();
         FluxDispatcher.dispatch({
             type: "LOCAL_ACTIVITY_UPDATE",
             socketId: SOCKET,
             activity: null
         });
-        restoreCustom();
+        giveBack();
     },
 
     flux: {
         START_SESSION() {
-            FluxDispatcher.wait(() => {
-                if (!active) return;
-                applyReplace();
-                refresh();
-            });
+            takeOver();
+            FluxDispatcher.wait(() => refresh());
         }
     },
 
