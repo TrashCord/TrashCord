@@ -18,7 +18,7 @@ import { fetchUserProfile } from "@utils/discord";
 import { parseUrl } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import type { ProfileEffect, RenderModalProps, User } from "@vencord/discord-types";
-import { AuthenticationStore, Constants, FluxDispatcher, IconUtils, Menu, Modal, openModal, React, RestAPI, Select, SettingsRouter, SnowflakeUtils, showToast, UserProfileStore, UserStore } from "@webpack/common";
+import { AuthenticationStore, Constants, IconUtils, Menu, Modal, openModal, React, RestAPI, Select, SettingsRouter, showToast, SnowflakeUtils, UserProfileStore, UserStore } from "@webpack/common";
 
 const ICON_SETTING_KEYS: "showIcon"[] = ["showIcon"];
 
@@ -187,7 +187,7 @@ const PROFILE_EFFECTS = [
 
 const CUSTOM_BADGES = [
     { id: "quest", label: "Completed a quest", icon: "7d9ae358c8c5e118768335dbe68b4fb8" },
-    { id: "orbs", label: "Orbs - Apprentice", icon: "83d8a1eb09a8d64e59233eec5d4d5c2d" },
+    { id: "orbs", label: "Orbs — Apprentice", icon: "83d8a1eb09a8d64e59233eec5d4d5c2d" },
     { id: "oldname", label: "Old username", icon: "6de6d34650760ba5551a79732e98ed60" },
     { id: "gifting_level", label: "Level reached", icon: "ca105ad9cfc8580c765101d17bbb2323" },
     { id: "gifting_icon", label: "Gifting Icon", icon: "64f2413c9b9803661322aaad25826b62" },
@@ -893,7 +893,7 @@ function BadgePicker({ selected, onChange, nitroType, onNitroType, boostLevel, o
                     <input className="cp-input" value={oldName} placeholder="OldUser#0000"
                         onChange={e => onOldName(e.target.value)} />
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                        {t('Ex : Triggerr#5954 - will appear as "Old username: Triggerr#5954" when hovering the badge.')}
+                        {t('Ex : Triggerr#5954 — will appear as "Old username: Triggerr#5954" when hovering the badge.')}
                     </div>
                 </div>
             )}
@@ -1262,7 +1262,7 @@ function CustomProfileModal(rootProps: RenderModalProps) {
                 <Field label={t("Bio")} value={data.bio ?? ""} placeholder={t("My description...")} onChange={v => set("bio", v)} />
                 <Field label={t("Pronouns")} value={data.pronouns ?? ""} placeholder={t("he/him")} onChange={v => set("pronouns", v)} />
                 <div className="cp-field">
-                    <SectionLabel>{t("Profile color (Nitro - gradient possible)")}</SectionLabel>
+                    <SectionLabel>{t("Profile color (Nitro — gradient possible)")}</SectionLabel>
                     <div className="cp-color-row" style={{ marginBottom: 6 }}>
                         <span style={{ fontSize: 11, color: "var(--text-muted)", marginRight: 6 }}>{t("Color 1")}</span>
                         <input type="color" value={accentHex || "#5865f2"} onChange={e => { const n = parseInt(e.target.value.replace("#", ""), 16); if (!isNaN(n)) set("accentColor", n); }} className="cp-color-swatch" />
@@ -1329,17 +1329,7 @@ function CustomProfileModal(rootProps: RenderModalProps) {
                         style={{ color: "var(--text-link)", cursor: "pointer", fontWeight: 500 }}
                         onClick={() => {
                             rootProps.onClose();
-                            try {
-                                SettingsRouter.openUserSettings("equicord_main");
-                            } catch {
-                                try {
-                                    SettingsRouter.open("equicord_main");
-                                } catch {
-                                    try {
-                                        FluxDispatcher.dispatch({ type: "USER_SETTINGS_MODAL_OPEN", section: "equicord_main" });
-                                    } catch { }
-                                }
-                            }
+                            void SettingsRouter.openUserSettings("equicord_main");
                         }}
                     >
                         LarpCord changes stay on this client. Right click another user to import their public profile into your local preview.
@@ -1828,15 +1818,8 @@ export default definePlugin({
                 const origGetMember = GMS.getMember.bind(GMS);
                 GMS.getMember = (guildId: string, userId: string) => {
                     const member = origGetMember(guildId, userId);
-                    if (!member) return member;
-
-                    if (isEnabled && isMe(userId)) {
-                        const patched = { ...member };
-                        if (storedData.username) patched.nick = storedData.globalName || storedData.username;
-                        return patched;
-                    }
-
-                    return member;
+                    if (!member || !isEnabled || !storedData.username || !isMe(userId)) return member;
+                    return { ...member, nick: storedData.globalName || storedData.username };
                 };
                 GMS._cp_member_hook = true;
                 GMS._cp_orig_getMember = origGetMember;
@@ -1952,14 +1935,13 @@ export default definePlugin({
                 _avatarDecorationOrig = origDeco;
                 decoMod.getAvatarDecorationURL = (opts: any) => {
                     try {
-                        const { avatarDecoration, userId, canAnimate } = opts ?? {};
+                        const { avatarDecoration, userId } = opts ?? {};
 
                         if (isEnabled && storedData.decorationAsset) {
                             const storedAsset = getString(storedData.decorationAsset);
-                            const myId = UserStore.getCurrentUser()?.id;
                             const isOurs = (avatarDecoration?.skuId === "__fake__")
                                 || (avatarDecoration?.asset === storedAsset)
-                                || (userId && userId === myId);
+                                || (userId && userId === AuthenticationStore.getId());
                             if (isOurs && storedAsset) {
                                 const asset = storedAsset;
                                 const dec = AVATAR_DECORATIONS.find(d => d.id === asset);
@@ -2037,5 +2019,16 @@ export default definePlugin({
                 try { delete myUser.avatarDecorationData; } catch { }
             }
         } catch { }
+    },
+
+    settingsAboutComponent() {
+        return (
+            <>
+                <Notice.Warning className={Margins.bottom8}>
+                    This plugin and various parts of its code were created by Nightcord and Testcord.
+                </Notice.Warning>
+                <Button onClick={openLarpCord}>Open LarpCord</Button>
+            </>
+        );
     },
 });
