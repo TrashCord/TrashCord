@@ -2,121 +2,238 @@
 
 # BadgeFarmer
 
-**Discord activity badges without the grinding.**
+**Equicord and Vencord userplugin for Discord's Game Time, Game Variety, and Streaming badges.**
 
 [![Equicord userplugin](https://img.shields.io/badge/Equicord-userplugin-5865F2?logo=discord&logoColor=white)](https://github.com/Equicord/Equicord)
 [![Vencord compatible](https://img.shields.io/badge/Vencord-userplugin-ED4245?logo=vencord&logoColor=white)](https://github.com/Vendicated/Vencord)
-[![Mobile](https://img.shields.io/badge/Mobile-console%20edition-34C759?logo=ios&logoColor=white)](#mobile)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-[Install](#install) · [Mobile](#mobile) · [How it works](#how-it-works) · [FAQ](#faq)
+[What works right now](#what-works-right-now) · [Install](#install) · [Update or reinstall](#update-or-reinstall) · [Required settings](#required-settings) · [How to use each mode](#how-to-use-each-mode) · [Troubleshooting](#troubleshooting) · [Console script](#console-script) · [Badge tiers](#badge-tiers)
 
 </div>
 
 ---
 
-Discord gives you three activity badges now. One for hours played, one for how many different games, one for hours streamed. Top tier is 5,000 hours and 100 games each. That's a year of your life for pixels next to your name.
+Read this page before opening an issue or DMing for help. You will find answers to common questions below.
 
-This plugin reports sessions to Discord's analytics endpoint using the same event format the real client sends. Hours land on your profile through the nightly pipeline. Pick a game, pick a target, click once, go do something else.
+## What works right now
 
-Game time engine builds on [gameSessionSpoofer](https://github.com/Accentaro/gameSessionSpoofer). Streaming engine is a 1:1 port of [lawerth/discord-streamer](https://github.com/lawerth/discord-streamer)'s telemetry service.
+Discord updates its badge backend often. Current status as of December 2026:
+
+| Badge | Works? | Speed | Method |
+| --- | --- | --- | --- |
+| **Game Variety** (100 games) | Yes | ~4 seconds | Claims unused Windows games via `/science` (chronological `launch_game` + heartbeats). Live Idle rotation counts unique games too. |
+| **Game Time** (5,000 hrs) | Yes | 1x real time | **Live idle** broadcasts live `Playing` presence (`LOCAL_ACTIVITY_UPDATE` + `RUNNING_GAMES_CHANGE`) and 5-minute real-time heartbeats (0% CPU). Supports pinning up to **5 custom games** or auto-rotating. |
+| **Streaming** (5,000 hrs) | Yes | 1x real time | **Go live** in a voice channel with an alt watching (480p / 15 FPS low-power + 2-hour checkpoints). Discord verifies against live media servers. |
+| **Dual-Track (Streaming + Game Time)** | Yes | 1x real time (2 badges at once) | Enable **Also idle a game while live** in the Streaming tab (or run **All three** in a voice channel) to earn **Streaming** and **Game Time** on the same clock. |
+| **Instant `/science` Game Time** | Patched | N/A | Discord patched backdated `/science` Game Time bursts in Nov 2026. **Fast spread** / **Single game** remain for testing and Variety only. |
+| **5x Concurrent Game Multiplication** | Patched / Deduped | 1x real time | Discord deduplicates overlapping game sessions to **1x wall-clock time** (5 games for 16h = ~16h Game Time, not 80h). Running 2–5 games still displays multiple titles and counts toward Variety. |
+| **Account Age / Nitro** | No | N/A | Stored server-side from account creation / billing. Any tool claiming to spoof Account Age is fake. |
+
+> [!IMPORTANT]
+> Discord does **not** update profile badges right away. Expect a **24 to 48 hour** delay after farming before your profile badge tier changes.
+
+## Platform support
+
+- **Windows, Linux (including Fedora/Aurora/Arch/Ubuntu), macOS, Vesktop, and Equibop**: supported via Equicord or Vencord.
+- **Desktop web browser (Chrome, Firefox, Edge)**: you cannot install userplugins in a normal browser without the extension, so use the standalone [console.js](#console-script) script in DevTools (`Ctrl+Shift+I` › Console).
+- **Chromebook / iOS / Android**: not supported. Discord does not count mobile or console play toward these badges, and Equicord/Vencord userplugins do not run on mobile apps.
 
 ## Install
 
-Drop the `BadgeFarmer` folder into your userplugins directory, rebuild, restart:
+You need a local **Equicord** or **Vencord** dev build (`git`, `node`, and `pnpm` installed). Follow the Equicord or Vencord build guide first if you have never built from source.
 
 ```bash
-# from your Equicord/Vencord clone
 cd src/userplugins
 git clone https://github.com/aboveproof/BadgeFarmer.git
-
-# rebuild and restart
+cd ../..
 pnpm build
 ```
 
-Enable it in **Settings, Plugins, BadgeFarmer**. The dashboard lives in the plugin settings.
+Then inject into Discord if this is your first build (`pnpm inject`), quit Discord from the system tray (closing the window leaves it running), reopen it, and enable **BadgeFarmer** under **User Settings › Plugins**.
 
-Vencord instead of Equicord works too. The plugin only touches APIs both forks share.
+### Opening the dashboard
 
-## Mobile
+- **Equicord**: click the shield/badge icon in Discord's top-right header bar, open the Equicord Toolbox menu, or go to **User Settings › Plugins › BadgeFarmer**.
+- **Vencord**: go to **User Settings › Vencord › Plugins › BadgeFarmer**, or open **Open Badge Farmer** in `VencordToolbox`.
 
-No native Kettu or Snowcord plugin, on purpose. Those mods run a completely different plugin system than Vencord so the Equicord plugin can't just be dropped in. What works instead is [`console.js`](console.js), a single script that runs in any client with a JavaScript console. Kettu's eval command, Revenge and Bunny dev tools, desktop DevTools, all fine. It finds your session token on its own and falls back to `BadgeFarmer.token = "..."` if it can't.
+## Update or reinstall
 
-```js
-BadgeFarmer.gameTime("Dota 2", 5000)  // game time, backdated chunks
-BadgeFarmer.variety()                 // 100 random games
-BadgeFarmer.stream(100)               // live heartbeats, go live with a viewer first
-BadgeFarmer.maxAll()
-BadgeFarmer.stop()
-BadgeFarmer.status
+### Quick update
+
+Run this inside your Equicord or Vencord folder:
+
+```bash
+cd src/userplugins/BadgeFarmer
+git pull
+cd ../../..
+pnpm build
 ```
 
-iOS suspends backgrounded apps so keep the client open while it runs.
+Quit Discord from the system tray and reopen it.
 
-## Modes
+### Clean delete and reinstall
 
-| Mode | What it does | Time to max |
-| --- | --- | --- |
-| **Game Time** | Credits hours for one game you pick, up to 5,000 (Eternal tier) | ~10 min |
-| **Variety** | Credits short sessions across 100 unique games (Universalist tier) | ~5 min |
-| **Streaming** | Attaches to your live stream and credits 10h per minute of runtime | 5,000h in ~9 min live |
-| **Max All** | All three, back to back | ~25 min total |
+If `git pull` errors out or you installed an old copy by hand:
 
-Game Time and Variety send finished sessions in 2 hour chunks, backdated up to 24 hours and chained without overlap. 5,000 hours doesn't need 208 days of wall clock time.
+```bash
+# Windows (PowerShell)
+Remove-Item -Recurse -Force src/userplugins/BadgeFarmer
+git clone https://github.com/aboveproof/BadgeFarmer.git src/userplugins/BadgeFarmer
+pnpm build
+```
 
-Streaming is different because the streaming badge is different. Fake sessions never register. We tested that thoroughly: the requests succeed and the badge ignores every hour. Discord checks stream hours against real live sessions on their media servers. So stream mode attaches to an actual live stream. Join a voice channel, go live with any screenshare, have someone watching (an alt counts), start the run. Each minute of real runtime posts a heartbeat claiming 10 hours against your real session. 5,000 hours takes 9 minutes of being live.
+```bash
+# Linux / macOS
+rm -rf src/userplugins/BadgeFarmer
+git clone https://github.com/aboveproof/BadgeFarmer.git src/userplugins/BadgeFarmer
+pnpm build
+```
 
-Not live when you start? The run tells you and falls back to per minute mode.
+Restart Discord after `pnpm build` finishes.
 
-The game catalog comes from Discord's public [detectable applications endpoint](https://discord.com/api/v10/applications/detectable), about 25,000 titles, so every game you credit is one Discord already knows.
+## Required settings
 
-## How it works
+Check all four before starting a run. If any of these are wrong, Discord drops your hours:
 
-Discord's desktop client tracks detected games through a `RunningGameStore`. When it spots one it sends `launch_game` and `running_game_heartbeat` events to the `/science` analytics endpoint, tagged with a session ID and a duration. The badge pipeline reads those heartbeats nightly and adds the duration to your totals.
+1. **Data personalization**: **User Settings › Data & Privacy › Use data to personalize my Discord experience** must be **ON**. BadgeFarmer shows a red banner if this is off.
+2. **Activity sharing (for Game Time)**: **User Settings › Activity Privacy › Share your detected activity with others** must be **ON**. BadgeFarmer shows a banner with a one-click **Enable sharing** button if this is off.
+3. **Visible status (for Game Time)**: set your Discord status to **Online**, **Idle**, or **Do Not Disturb** (not **Invisible**). BadgeFarmer shows a **Go Online** button if you are Invisible.
+4. **NoTrack (`Allow Badge Tracking`)**: open **Plugins › NoTrack** and make sure **Allow Badge Tracking** is **ON**, then reload Discord (`Ctrl+R`). Do **not** delete `noTrack.ts` (deleting core files breaks the build). BadgeFarmer has one-click **Enable in NoTrack** and **Reload** buttons if this is off.
 
-BadgeFarmer does three things:
+## How to use each mode
 
-1. Injects a spoofed game into `RunningGameStore` through the client's own `RUNNING_GAME_SET_DEBUG_GAME` dispatch, so your presence shows the game
-2. Grabs your real analytics token from `/users/@me`
-3. Sends the same `launch_game` + `running_game_heartbeat` pair the real client sends, duration filled in
+### Your badge progress bar (top of dashboard)
 
-For streaming the plugin reads your actual live stream from `ApplicationStreamingStore`, real guild and channel IDs, real viewer count, and posts the `media_session_joined`, `video_stream_started`, `video_stream_heartbeat`, `video_stream_ended` chain against it. Event schemas come from [discord-streamer](https://github.com/lawerth/discord-streamer).
+Opening BadgeFarmer reads three sources so runs start from your real progress instead of zero:
 
-When a run hits its target it stops itself and tells you it's done.
+1. **Discord badge directory & profile**: pulls exact hours and game counts from `BadgeDirectoryStore` (the same data shown in Discord's "Your badges" popup) and profile badge icons.
+2. **PC game history**: reads `RunningGameStore.getGamesSeen(true)` to skip games Discord already saw on your PC.
+3. **Local `DataStore` ledger**: saves live Game Time and Streaming progress every 24 seconds so multi-day runs resume right where you left off.
 
-## FAQ
+- **Sync profile**: refreshes your live numbers from Discord.
+- **Set baseline**: lets you type manual starting hours/games if you played on another PC before Discord synced, or click **Reset local cache** to clear saved numbers.
+- **Goal mode**: **Reach target** subtracts what you already have; **Add full amount on top** ignores your existing total and farms the full number you typed.
+- **`+queued` pill**: shows hours/games sent by BadgeFarmer that have not appeared on your Discord profile yet (wait 24 to 48 hours for Discord's sync).
 
-**The settings show "Could not load the game list" or "Unexpected end of input".**
-The game list request may have been blocked. DiscordHardened's default GoofCord firewall rules block `https://discord.com/api/v10/applications/detectable` and return an empty response, which older versions of BadgeFarmer tried to parse as JSON.
+### 1. Game Time
 
-Add `https://discord.com/api/v10/applications/detectable` to DiscordHardened's `allowedRequestUrls` setting, then close and reopen BadgeFarmer's settings to retry. This allows only the game list endpoint without disabling the firewall. If you do not use DiscordHardened, check other request filters for this URL.
+- **Live idle (use this one)**: shows up to 5 verified Windows games as running on your Discord profile without installing or running any `.exe` files (0% CPU). Works on Windows, Linux, macOS, Vesktop, and Equibop by broadcasting Gateway `Playing` presence (`LOCAL_ACTIVITY_UPDATE` + `RUNNING_GAMES_CHANGE`) and 5-minute real-time heartbeats per game.
+  - Leave the search box blank to auto-pick unused Windows games and rotate every 12 hours, or **search and pin up to 5 custom games** yourself (displayed as removable chips).
+  - **Concurrent games (1–5)**: `1` is normal; you can show up to `5` games at once (either auto-picked or custom-pinned). Discord deduplicates overlapping playtime to **1x wall-clock time**. Running 5 games at once does not multiply Game Time hours, though each active slot sends heartbeats and counts toward Game Variety.
+  - While running, the live card shows how many heartbeats have gone through and the accurate 1x ETA.
+- **Fast spread / Single game**: kept for testing, but Discord patched instant `/science` Game Time in Nov 2026 so these move Game Variety at most. Use **Live idle** for Game Time.
 
-BadgeFarmer now detects empty responses and displays an actionable error instead of a JSON parsing error. The search field also shows "Game list unavailable" rather than remaining on "Loading game list...".
+### 2. Game Variety
 
-**How long until badges appear?**
-Discord processes analytics nightly. Expect movement within 24 hours of a run. Sometimes it takes two or three days.
+- Pick your target (click the last green/blurple bar segment for **Universalist = 100 games**) and click **Start Variety**.
+- Takes about 4 seconds. Skips games already seen on your PC and games claimed in prior runs.
+- Wait 24 to 48 hours for Discord to update your profile badge.
 
-**It's been days and nothing happened.**
-Check the "use data to personalize" toggle in Settings, Privacy and Safety. If that's off, Discord drops the events server side and you get nothing. The client also needs to stay open for the whole run. NoTrack is fine, leave it on. Its patch only kills Discord's own analytics batching and this plugin posts straight to `/science`, which goes around it.
+### 3. Streaming
 
-**Does the streaming badge need an actual stream?**
-Yes. Fabricated sessions with no stream behind them never register, no matter what shape you send them in. Go live in a voice channel with any screenshare, a blank 10fps loop is enough, and have a viewer. An alt account watching the stream counts. Start the run while live.
+Discord verifies Streaming hours against live voice/media servers and requires at least one viewer watching your stream.
 
-**Can I pick which games get credited for variety?**
-Variety pulls 100 random titles from Discord's catalog. The shuffle is the point. A spread of random games reads way more natural than 100 hand picked favorites.
+1. Join a normal voice channel in a private server (Stage channels do not work).
+2. Under **Capture source**, pick a **single blank window** (like Notepad) instead of `Main screen` so you do not share your desktop.
+3. Keep **Low-power 480p / 15 FPS** on (cuts GPU and upload load, then restores your normal quality on Stop or close).
+4. Optional: turn on **2-hour checkpoints** to restart Go Live every 2 hours (avoids Discord's continuous stream cutoff; only checkpoints while a viewer is watching) and **Also idle a game while live** (with an optional custom game picker) so the same overnight hours count toward both **Game Time** and **Streaming** at once.
+5. Click **Go live**.
+6. Join the same voice channel on an **alt account** and watch your stream.
+   - If your alt runs Equicord/Vencord with BadgeFarmer, click **Watch this call** on the alt (works even if the alt lacks Go Live permission in that channel).
+   - If your alt is in a normal browser tab, click **Copy alt script** on your main, open DevTools (`Ctrl+Shift+I` › Console) on the alt tab, and paste it. It auto-joins your stream and keeps it unpaused 24/7 even in background tabs and across 2-hour checkpoints.
 
-**Is this detectable?**
-The events match what the real client sends, fingerprints and session IDs included. You're still sending 5,000 hours of playtime in ten minutes, which no human produces. Discord hasn't acted on this pattern so far. Past performance is not a promise.
+> [!WARNING]
+> Leaving **Capture source** on `Main screen` broadcasts your entire monitor to anyone in the voice channel. Pick a single window or close private tabs before clicking **Go live**.
+
+### 4. All three
+
+Runs **Game Variety** first (~4 seconds to finish Universalist), then starts **Go Live + Live Game Time** together if you are in a voice channel (and continues into **Live Game Time** if Streaming finishes first), or starts **Live Game Time** if you are not in a voice channel.
+
+## Troubleshooting
+
+**I ran 5 concurrent games for 16 hours, BadgeFarmer showed 80 hours, and Discord only counted ~16 hours.**
+Discord deduplicates overlapping game sessions to **1x wall-clock time** (you can only earn 1 hour of Game Time per real hour, regardless of how many games are open). Older versions of BadgeFarmer multiplied the local counter by the number of concurrent games. Update to the latest version: BadgeFarmer now tracks accurate **1x wall-clock time**, sends per-game heartbeats for all active slots, and lets you **pick up to 5 custom games** yourself. If your local counter was inflated by an older version, click **Set baseline › Reset local cache** and then **Sync profile**.
+
+**My Game Variety went up (e.g. 100+ or 400+ games) but Game Time is still 0 hours.**
+You ran **Fast spread** or an older version of the plugin. Discord patched instant `/science` Game Time in November 2026. Update to the latest version and use **Live idle** under the **Game Time** tab with Activity Sharing on and your status not set to Invisible.
+
+**I ran it and my badge did not change yet.**
+Discord syncs activity badges every **24 to 48 hours**. Waiting a day or two is normal. Click **Sync profile** inside BadgeFarmer after 24–48h to check your updated count.
+
+**"Start Live Idle" or "Go live" is grayed out.**
+Look at the text right next to the grayed-out button, it tells you the exact reason:
+- `Enable badge tracking in NoTrack above`: click **Enable in NoTrack** and **Reload**.
+- `Join a voice channel before starting`: join a regular voice channel first (not a Stage channel).
+- `You lack permission to stream in this voice channel`: use your own private server where you have Stream permission.
+- `Target reached`: your current hours already meet the target box. Click a higher tier bar segment or switch Goal mode to **Add full amount on top**.
+- `Pick a game` (Single game tab): type a game name into the search box and click a result.
+
+**NoTrack warning still shows even though "Allow Badge Tracking" is on.**
+Update BadgeFarmer (`git pull` + `pnpm build` + full restart). Older builds had a bug that flagged `NoTrack` even when `Allow Badge Tracking` was enabled.
+
+**Build failed on Vencord (`No matching export` / `@api/HeaderBar`).**
+You are on an outdated commit. Update BadgeFarmer (`git pull` + `pnpm build`). Current `main` builds clean on both Vencord and Equicord.
+
+**My stream pauses or stops counting while minimized / overnight.**
+Make sure your alt watches the stream rather than sitting idle in the voice channel, and runs **Watch this call** or the **Copy alt script** snippet. Keep your PC from going to sleep (Windows **Power & sleep -> Never**).
 
 **Will this get my account banned?**
-It violates the Terms of Service, same as every client mod. Ban risk from analytics spoofing looks like zero in practice, and "looks like" is doing a lot of work in that sentence. Your call.
+Client mods and activity spoofing break Discord's Terms of Service. Use at your own risk, and test on an alt account if you do not want any risk on your main.
 
-## Credits
+## Badge tiers
 
-- [lawerth/discord-streamer](https://github.com/lawerth/discord-streamer) for the streaming telemetry engine, ported 1:1. Their research into the media session and video stream event chain is what makes stream farming work at all. MIT licensed.
-- [Accentaro/gameSessionSpoofer](https://github.com/Accentaro/gameSessionSpoofer) for the science endpoint approach and the game time event schemas.
-- [Equicord](https://github.com/Equicord/Equicord) and [Vencord](https://github.com/Vendicated/Vencord) for the platform.
+Click any segment on the tier bar in the dashboard to set your target to that tier. Green segments are unlocked; blurple segments are planned.
+
+| Tier | Game Time (hours) | Game Variety (games) | Streaming (hours) |
+| --- | --- | --- | --- |
+| 1 | Casual (1) | Sampler (2) | Newcomer (1) |
+| 2 | Recreational (5) | Dabbler (5) | Fledgling (5) |
+| 3 | Dedicated (20) | Enthusiast (10) | Breakout (20) |
+| 4 | Committed (75) | Ranger (15) | Standout (75) |
+| 5 | Serious (150) | Explorer (20) | Trendsetter (150) |
+| 6 | Devoted (300) | Adventurer (30) | Headliner (300) |
+| 7 | Seasoned (500) | Voyager (40) | Star (500) |
+| 8 | Ironclad (1,000) | Maverick (60) | Sensation (1,000) |
+| 9 | Unshakeable (2,000) | Polymath (80) | Visionary (2,000) |
+| 10 | Eternal (5,000) | Universalist (100) | Phenomenon (5,000) |
+
+## Console script
+
+If you do not use Equicord or Vencord, open Discord in a desktop browser or client, press `Ctrl+Shift+I` › **Console**, and paste [console.js](console.js):
+
+```js
+BadgeFarmer.progress();                            // Show current tiers, hours, and remaining milestones
+BadgeFarmer.liveTime(20);                          // Live real-time Game Time idler (auto-rotates games, 1x wall-clock)
+BadgeFarmer.liveTime(20, "Dota 2");                // Live real-time Game Time pinned to one game
+BadgeFarmer.liveTime(20, ["Dota 2", "Rust"]);      // Live real-time Game Time pinned to up to 5 custom games
+BadgeFarmer.variety(5, 100);                       // Claim remaining unique Windows games up to 100 (~4s)
+BadgeFarmer.stream(20);                            // Resume low-power Go Live farm up to 20h
+BadgeFarmer.watch();                               // Run on your alt to auto-watch and stay unpaused 24/7
+BadgeFarmer.maxAll();                              // Finish Variety, then start Live Game Time
+BadgeFarmer.setBaseline({ time: 640 });            // Optional manual baseline override
+BadgeFarmer.resetProgress();                       // Clear local progress cache
+BadgeFarmer.stop();                                // Stop active run, clear presence, restore stream settings
+```
+
+## Project layout
+
+| File | Purpose |
+| --- | --- |
+| [index.tsx](index.tsx) | Cross-client plugin entry (Equicord HeaderBar + Vencord Toolbox), `UserSettingsAPI` dependency, unload cleanup |
+| [badges.ts](badges.ts) | 30-tier badge catalog, Discord CDN icon hashes, badge directory & profile parser |
+| [farmer.ts](farmer.ts) | Live Game Time idler (`LOCAL_ACTIVITY_UPDATE` + `RUNNING_GAMES_CHANGE`), `DataStore` ledger, `/science` runners, Go Live controller |
+| [science.ts](science.ts) | Windows desktop `X-Super-Properties` builder, PE `executable_fingerprint` generator, `/science` batch and live heartbeat posters |
+| [ui.tsx](ui.tsx) | Progress cards, privacy & NoTrack fix banners, Live idle controls, tier bars, capture source picker |
+| [styles.css](styles.css) | Theme-aware styles using Discord's CSS variables |
+| [console.js](console.js) | Standalone DevTools console edition |
+
+## Need help?
+
+Check [Troubleshooting](#troubleshooting) before reaching out. If you run into a bug, open an issue on [GitHub](https://github.com/aboveproof/BadgeFarmer/issues) with your OS, client (Equicord or Vencord), and a screenshot.
+
+If you add `@wkcp` on Discord, state your question or what you need in your first message. Include your OS, client, and a screenshot so I can answer in one reply.
 
 ## License
 
-MIT
+GPL-3.0. See [LICENSE](LICENSE).

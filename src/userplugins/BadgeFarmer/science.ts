@@ -6,7 +6,7 @@
 
 import type { RunningGame } from "@vencord/discord-types";
 import { findByPropsLazy, findStoreLazy } from "@webpack";
-import { RestAPI } from "@webpack/common";
+import { ApplicationStreamingStore, RestAPI } from "@webpack/common";
 
 const SCIENCE_URL = "/science";
 const ME_URL = "/users/@me";
@@ -214,17 +214,30 @@ export interface LiveStreamHandle {
 
 type ScienceEvent = { type: string; properties: Record<string, unknown>; };
 
-const POLL_MS = 5_000;
+const RETRY_MS = 5_000;
 const MINUTE_MS = 60_000;
 
 export function startLiveStream(o: LiveStreamOptions): LiveStreamHandle {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let wake: (() => void) | null = null;
+    let changed = false;
 
-    const pause = (ms: number) => new Promise<boolean>(resolve => {
-        wake = () => resolve(false);
-        timer = setTimeout(() => { wake = null; resolve(true); }, ms);
+    const onStreamChange = () => {
+        changed = true;
+        wake?.();
+    };
+
+    const pause = (ms: number | null) => new Promise<void>(resolve => {
+        const done = () => {
+            if (timer != null) clearTimeout(timer);
+            timer = null;
+            wake = null;
+            resolve();
+        };
+        if (stopped || (changed && ms == null)) return resolve();
+        wake = done;
+        if (ms != null) timer = setTimeout(done, ms);
     });
 
     const finished = (async () => {
@@ -295,17 +308,19 @@ export function startLiveStream(o: LiveStreamOptions): LiveStreamHandle {
         };
 
         try {
+            ApplicationStreamingStore.addChangeListener(onStreamChange);
             while (!stopped && fatal == null && o.shouldContinue() && credited() < o.targetHours) {
                 const now = Date.now();
-                const delta = now - lastTick;
+                const delta = phase === "slow" ? now - lastTick : 0;
                 lastTick = now;
+                changed = false;
                 const ctx = o.context();
 
                 if (ctx.location == null) {
                     setPhase("waiting");
                     await leave();
                     slowMs = 0;
-                    if (!await pause(POLL_MS)) break;
+                    await pause(null);
                     continue;
                 }
 
@@ -360,10 +375,13 @@ export function startLiveStream(o: LiveStreamOptions): LiveStreamHandle {
                     fatal = lastFailure || "errHb";
                     break;
                 }
-                if (!await pause(POLL_MS)) break;
+                const due = turbo ? MINUTE_MS - (Date.now() - lastTurbo) : MINUTE_MS - slowMs - (Date.now() - now);
+                await pause(failures > 0 ? RETRY_MS : Math.max(1_000, due));
             }
         } catch (error) {
             fatal = String(error);
+        } finally {
+            ApplicationStreamingStore.removeChangeListener(onStreamChange);
         }
 
         if (fatal != null) o.onError(fatal);
@@ -373,7 +391,6 @@ export function startLiveStream(o: LiveStreamOptions): LiveStreamHandle {
     return {
         stop() {
             stopped = true;
-            if (timer != null) clearTimeout(timer);
             wake?.();
         },
         finished

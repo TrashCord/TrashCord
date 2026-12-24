@@ -9,6 +9,7 @@ import { useForceUpdater } from "@utils/react";
 import { ApplicationStreamingStore, React, SelectedChannelStore, TextInput, useEffect, useMemo, useState, useStateFromStores, UserProfileStore, UserStore } from "@webpack/common";
 import type { CSSProperties, JSX, ReactNode } from "react";
 
+import { addedAt, isClaimed, isNew, loadCatalogue, pickFresh } from "./catalogue";
 import type { DetectableApp, FarmerStatus } from "./farmer";
 import * as Farmer from "./farmer";
 import { fmt, type Key, LANGUAGES, t } from "./i18n";
@@ -16,39 +17,12 @@ import { TURBO_HOURS_PER_MINUTE } from "./science";
 
 const cl = (name: string) => `vc-bf-${name}`;
 
-const DETECTABLE_APPS_URL = "https://discord.com/api/v10/applications/detectable";
 const MAX_RESULTS = 20;
 
-let cataloguePromise: Promise<DetectableApp[]> | null = null;
+const NEWEST_SHOWN = 10;
 const lowerCache = new WeakMap<DetectableApp[], string[]>();
 
-export function loadCatalogue(): Promise<DetectableApp[]> {
-    cataloguePromise ??= fetch(DETECTABLE_APPS_URL)
-        .then(async response => {
-            if (!response.ok) throw new Error(`Discord returned ${response.status}`);
-            const text = await response.text();
-            if (!text.trim()) throw new Error(t("errEmpty"));
-            return JSON.parse(text) as DetectableApp[];
-        })
-        .then(apps => {
-            const slim: DetectableApp[] = [];
-            for (const app of apps) {
-                if (app.id == null || app.name == null) continue;
-                slim.push({
-                    id: app.id,
-                    name: app.name,
-                    executables: app.executables?.map(e => ({ name: e.name, os: e.os, is_launcher: e.is_launcher }))
-                });
-            }
-            return slim;
-        })
-        .catch(error => {
-            cataloguePromise = null;
-            throw error;
-        });
-
-    return cataloguePromise;
-}
+export { loadCatalogue };
 
 function lowerOf(apps: DetectableApp[]): string[] {
     let lower = lowerCache.get(apps);
@@ -59,20 +33,22 @@ function lowerOf(apps: DetectableApp[]): string[] {
     return lower;
 }
 
-function useCatalogue(): { apps: DetectableApp[] | null; error: string | null; } {
+function useCatalogue() {
     const [apps, setApps] = useState<DetectableApp[] | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [version, setVersion] = useState(0);
 
     useEffect(() => {
         let cancelled = false;
-        loadCatalogue().then(
+        setError(null);
+        loadCatalogue(version > 0).then(
             loaded => { if (!cancelled) setApps(loaded); },
-            cause => { if (!cancelled) setError(t("listErr", { e: cause.message })); }
+            cause => { if (!cancelled) setError(t("listErr", { e: cause?.message ?? String(cause) })); }
         );
         return () => { cancelled = true; };
-    }, []);
+    }, [version]);
 
-    return { apps, error };
+    return { apps, error, reload: () => setVersion(v => v + 1) };
 }
 
 export function useFarmerStatus(): FarmerStatus {
@@ -135,12 +111,6 @@ function BadgesPanel(): JSX.Element {
     );
 }
 
-function randomGame(apps: DetectableApp[]): DetectableApp {
-    const pool = apps.filter(app => app.executables?.some(e => e.os === "win32"));
-    const list = pool.length > 0 ? pool : apps;
-    return list[Math.floor(Math.random() * list.length)];
-}
-
 const TIME_AT = [1, 8, 20, 78, 250, 1000, 2500, 5000];
 const VARIETY_AT = [3, 10, 25, 50, 100];
 
@@ -181,15 +151,6 @@ function formatDuration(minutes: number): string {
     const rest = hours % 24;
     const unit = t("unitDay");
     return days >= 10 || rest === 0 ? `${fmt(days)} ${unit}` : `${days} ${unit} ${rest} h`;
-}
-
-function pickVarietyPool(apps: DetectableApp[], count: number): DetectableApp[] {
-    const pool = [...apps];
-    for (let i = 0; i < count && i < pool.length; i++) {
-        const j = i + Math.floor(Math.random() * (pool.length - i));
-        [pool[i], pool[j]] = [pool[j], pool[i]];
-    }
-    return pool.slice(0, count);
 }
 
 export function statusText(s: FarmerStatus): string {
@@ -424,7 +385,7 @@ function GameTimeCard({ apps, loadError, status, busy, onEta }: {
                 className={cl("btn")}
                 disabled={busy || apps == null || parsedHours == null || parsedChunk == null}
                 onClick={() => {
-                    void Farmer.startGameTime(selected ?? randomGame(apps!), parsedHours!, parsedChunk!);
+                    void Farmer.startGameTime(selected != null ? [selected] : pickFresh(apps!, 1), parsedHours!, parsedChunk!);
                     clear();
                 }}
             >
@@ -466,7 +427,7 @@ function VarietyCard({ apps, status, busy, onEta }: { apps: DetectableApp[] | nu
             <button
                 className={cl("btn")}
                 disabled={busy || apps == null || parsedMinutes == null || parsedCount == null}
-                onClick={() => void Farmer.startVariety(pickVarietyPool(apps!, parsedCount!), parsedMinutes!)}
+                onClick={() => void Farmer.startVariety(pickFresh(apps!, parsedCount!), parsedMinutes!)}
             >
                 {t("runVariety")}
             </button>
@@ -591,6 +552,31 @@ function OptionsPanel({ onLanguage }: { onLanguage: () => void; }): JSX.Element 
     );
 }
 
+function NewestPanel({ apps, onRefresh }: { apps: DetectableApp[]; onRefresh: () => void; }): JSX.Element {
+    const [open, setOpen] = useState(false);
+    const count = useMemo(() => apps.reduce((n, app) => n + (isNew(app.id) ? 1 : 0), 0), [apps]);
+
+    return (
+        <div className={cl("check")}>
+            <button className={cl("link")} onClick={() => setOpen(o => !o)} aria-expanded={open}>
+                {open ? "\u25BE " : "\u25B8 "}{t("newTitle")} · {t("newCount", { n: fmt(count) })}
+            </button>
+            {open && (
+                <>
+                    {apps.slice(0, NEWEST_SHOWN).map(app => (
+                        <div key={app.id} className={cl("picked")}>
+                            <span>{isNew(app.id) && <b className={cl("yes")}>{t("newTag")} </b>}{app.name}</span>
+                            <span className={cl("muted")}>{isClaimed(app.id) ? "\u2713 " : ""}{addedAt(app.id).toLocaleDateString()}</span>
+                        </div>
+                    ))}
+                    <Note text={t("newNote")} />
+                    <button className={cl("link")} onClick={onRefresh}>{t("newRefresh")}</button>
+                </>
+            )}
+        </div>
+    );
+}
+
 function TotalEta({ etas }: { etas: Array<number | null>; }): JSX.Element | null {
     const [game, variety, turbo, slow] = etas;
     if (game == null && variety == null && turbo == null) return null;
@@ -617,7 +603,7 @@ function MaxAllEta(): JSX.Element {
 }
 
 export function BadgeFarmerDashboard(): JSX.Element {
-    const { apps, error } = useCatalogue();
+    const { apps, error, reload } = useCatalogue();
     const status = useFarmerStatus();
     const busy = status.mode !== "IDLE";
     const eta = busy ? remainingText(status) : null;
@@ -682,6 +668,8 @@ export function BadgeFarmerDashboard(): JSX.Element {
             </div>
 
             <BadgesPanel />
+
+            {apps != null && <NewestPanel apps={apps} onRefresh={reload} />}
 
             <fieldset className={cl("fs")} disabled={locked}>
             <div className={cl("cards")}>

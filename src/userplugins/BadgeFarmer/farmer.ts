@@ -11,6 +11,7 @@ import type { RunningGame } from "@vencord/discord-types";
 import { findStoreLazy } from "@webpack";
 import { ApplicationStreamingStore, FluxDispatcher, SelectedChannelStore, showToast } from "@webpack/common";
 
+import { markClaimed, pickFresh, saveClaimed } from "./catalogue";
 import { fmt, t } from "./i18n";
 import { creditPlaytime, fingerprintFor, type LiveContext, startLiveStream, type StreamLocation, type StreamPhase } from "./science";
 
@@ -65,6 +66,8 @@ const MAX_CHUNK_HOURS = 500;
 const REQUEST_DELAY_MS = 600;
 const RETRY_DELAY_MS = 3_000;
 const MAX_FAILED_BURSTS = 5;
+const MAX_RATE_WAIT_MS = 30_000;
+const SPREAD_HOURS = 24;
 
 let mode: FarmerMode = "IDLE";
 let activeGame: SpoofedGame | null = null;
@@ -283,25 +286,18 @@ async function withRetry(action: () => Promise<void>): Promise<boolean> {
         } catch (error) {
             errors++;
             lastError = friendly(error);
-            if (attempt < 2) await sleep(RETRY_DELAY_MS);
+            const retryAfter = Number((error as { body?: { retry_after?: number; }; })?.body?.retry_after) * 1000;
+            if (attempt < 2) await sleep(Math.min(retryAfter || RETRY_DELAY_MS, MAX_RATE_WAIT_MS));
         }
     }
     return false;
-}
-
-function shuffled<T>(items: T[]): T[] {
-    const pool = [...items];
-    for (let index = pool.length - 1; index > 0; index--) {
-        const picked = Math.floor(Math.random() * (index + 1));
-        [pool[index], pool[picked]] = [pool[picked], pool[index]];
-    }
-    return pool;
 }
 
 async function creditGameChunk(game: SpoofedGame, hours: number): Promise<void> {
     const slot = nextSlot(hours * 3_600_000);
     const own = abortToken;
     await creditPlaytime(game, hours * 3_600_000, slot.start);
+    markClaimed(game.id);
     if (own === abortToken) hoursCredited += hours;
 }
 
@@ -309,6 +305,7 @@ async function creditVarietySession(game: SpoofedGame, minutes: number): Promise
     const slot = nextSlot(minutes * 60_000);
     const own = abortToken;
     await creditPlaytime(game, minutes * 60_000, slot.start);
+    markClaimed(game.id);
     if (own === abortToken) gamesCredited++;
 }
 
@@ -351,16 +348,19 @@ async function runStream(targetHours: number): Promise<void> {
     liveSession = null;
 }
 
-async function runGameTime(app: { id: string; name: string; exeName: string; }, targetHours: number, chunkHours = DEFAULT_CHUNK_HOURS): Promise<void> {
+async function runGameTime(specs: GameSpec[], targetHours: number, chunkHours = DEFAULT_CHUNK_HOURS): Promise<void> {
     let credited = 0;
     let failedBursts = 0;
     const chunkSize = Math.min(Math.max(1, chunkHours), MAX_CHUNK_HOURS);
     const own = abortToken;
+    const spread = specs.length > 1;
+    let index = 0;
     clearGame();
 
     while (running && own === abortToken && credited < targetHours) {
-        const chunk = Math.min(chunkSize, targetHours - credited);
-        const game = activeGame ?? buildGame(app, cursor);
+        const chunk = Math.min(chunkSize, targetHours - credited, spread ? SPREAD_HOURS : MAX_CHUNK_HOURS);
+        const spec = specs[index % specs.length];
+        const game = activeGame?.id === spec.id ? activeGame : buildGame(spec, cursor);
         showGame(game);
         const ok = await withRetry(() => creditGameChunk(game, chunk));
         if (!ok) {
@@ -372,6 +372,7 @@ async function runGameTime(app: { id: string; name: string; exeName: string; }, 
         }
         failedBursts = 0;
         credited += chunk;
+        index++;
         notify();
         await sleep(REQUEST_DELAY_MS);
     }
@@ -421,16 +422,18 @@ function markFinished(message: string): void {
 
 type GameSpec = { id: string; name: string; exeName: string; };
 
-export async function startGameTime(app: DetectableApp, hours = MAX_BADGE_HOURS, chunkHours = DEFAULT_CHUNK_HOURS): Promise<void> {
-    const spec: GameSpec = { id: app.id, name: app.name, exeName: executableFor(app) };
-    if (!begin("GAME_TIME")) return;
+const toSpec = (app: DetectableApp): GameSpec => ({ id: app.id, name: app.name, exeName: executableFor(app) });
+
+export async function startGameTime(apps: DetectableApp[], hours = MAX_BADGE_HOURS, chunkHours = DEFAULT_CHUNK_HOURS): Promise<void> {
+    const specs = apps.map(toSpec);
+    if (specs.length === 0 || !begin("GAME_TIME")) return;
     gameTarget = hours;
-    notice(t("toastStarted", { what: `${t("gameTime")}: ${spec.name}` }));
+    notice(t("toastStarted", { what: specs.length > 1 ? t("gameTime") : `${t("gameTime")}: ${specs[0].name}` }));
     const token = abortToken;
     try {
-        await runGameTime(spec, hours, chunkHours);
+        await runGameTime(specs, hours, chunkHours);
         if (running && hoursCredited >= hours) {
-            markFinished(t("doneGame", { h: fmt(hoursCredited), name: spec.name }));
+            markFinished(t("doneGame", { h: fmt(hoursCredited), name: specs.length > 1 ? t("variety") : specs[0].name }));
         }
     } catch (error) {
         lastError = friendly(error);
@@ -442,7 +445,7 @@ export async function startGameTime(app: DetectableApp, hours = MAX_BADGE_HOURS,
 export async function startVariety(apps: DetectableApp[], minutesPerGame = DEFAULT_VARIETY_MINUTES): Promise<void> {
     if (!begin("VARIETY")) return;
     notice(t("toastStarted", { what: t("variety") }));
-    varietyList = apps.map(app => buildGame({ id: app.id, name: app.name, exeName: executableFor(app) }, cursor));
+    varietyList = apps.map(app => buildGame(toSpec(app), cursor));
     varietyIndex = 0;
     const token = abortToken;
     try {
@@ -481,12 +484,12 @@ export async function maxAll(apps: DetectableApp[]): Promise<void> {
     notice(t("toastStarted", { what: t("maxAll") }));
     const token = abortToken;
     try {
-        varietyList = shuffled(apps).slice(0, MAX_VARIETY_GAMES).map(app => buildGame({ id: app.id, name: app.name, exeName: executableFor(app) }, cursor));
+        varietyList = pickFresh(apps, MAX_VARIETY_GAMES).map(app => buildGame(toSpec(app), cursor));
         varietyIndex = 0;
         await runVariety(varietyList, 1.5);
 
         if (running && varietyList.length > 0) {
-            await runGameTime(varietyList[0], MAX_BADGE_HOURS);
+            await runGameTime(pickFresh(apps, Math.ceil(MAX_BADGE_HOURS / SPREAD_HOURS)).map(toSpec), MAX_BADGE_HOURS);
         }
 
         if (running) {
@@ -508,6 +511,7 @@ function finish(): void {
     running = false;
     mode = "IDLE";
     clearGame();
+    saveClaimed();
     varietyList = [];
     varietyIndex = 0;
     persist(true);

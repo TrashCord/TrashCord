@@ -18,12 +18,12 @@ const en = {
     gtS1: "Optional: search and pick a game. If you skip it, a random one is used.",
     gtS2: "Choose the total hours and how many hours each request claims.",
     gtS3: "Big chunks finish in minutes. Small chunks look more like real play.",
-    varS1: "Random games from Discord's catalog are picked.",
+    varS1: "The newest games you haven't used yet are picked first.",
     varS2: "Each game gets one short fake session.",
     varS3: "Games Discord has never seen may not fully register.",
     stS1: "Join a voice channel, go live (screen share) and have someone watch, an alt works.",
     stS2: "With a viewer: Turbo, 10h claimed per minute. Without: Slow, 1h per real hour.",
-    stS3: "Turbo is untested: try 100h first and check your badge tomorrow.",
+    stS3: "Turbo may not register: try 100h first and check your badge tomorrow.",
     gtHoursL: "Hours to credit",
     gtHoursH: "Total hours added to the game. 5000 reaches the top tier.",
     gtChunkL: "Hours sent at once",
@@ -88,8 +88,8 @@ const en = {
     hdrIdle: "Idle",
     hdrSettings: "Settings",
     attn: "Attention",
-    gtRandom: "No game picked: a random one will be used.",
-    creditRandom: "Credit a random game",
+    gtRandom: "No game picked: the newest unused one is used.",
+    creditRandom: "Start",
     badgesTitle: "Your badges",
     badgeNone: "not detected",
     badgesNote: "Read from your profile. New badges appear after Discord's daily update.",
@@ -128,7 +128,12 @@ const en = {
     etaNoStream: "no Streaming",
     etaLeft: "About {eta} left",
     unitDay: "d",
-    maxN: "max {n}"
+    maxN: "max {n}",
+    newTitle: "Newest games",
+    newCount: "{n} new since last time",
+    newTag: "NEW",
+    newNote: "Date = when the game was added to Discord. ✓ = already used.",
+    newRefresh: "Refresh list"
 };
 
 export type Key = keyof typeof en;
@@ -146,12 +151,12 @@ const it: Dict = {
     gtS1: "Facoltativo: cerca e scegli un gioco. Se salti, ne viene usato uno casuale.",
     gtS2: "Imposta le ore totali e quante ore richiede ogni invio.",
     gtS3: "Blocchi grandi finiscono in pochi minuti. Blocchi piccoli sembrano più realistici.",
-    varS1: "Vengono scelti giochi casuali dal catalogo di Discord.",
+    varS1: "Vengono scelti per primi i giochi più nuovi che non hai ancora usato.",
     varS2: "Ogni gioco riceve una breve sessione finta.",
     varS3: "I giochi che Discord non ha mai visto potrebbero non registrarsi del tutto.",
     stS1: "Entra in un canale vocale, vai in live (condivisione schermo) e fai guardare qualcuno, va bene anche un alt.",
     stS2: "Con spettatore: Turbo, 10h richieste al minuto. Senza: Lento, 1h per ogni ora reale.",
-    stS3: "Il Turbo non è testato: prova prima con 100h e controlla il badge domani.",
+    stS3: "Il Turbo potrebbe non essere registrato: prova prima 100h e controlla il badge domani.",
     gtHoursL: "Ore da accreditare",
     gtHoursH: "Ore totali aggiunte al gioco. 5000 raggiunge il livello massimo.",
     gtChunkL: "Ore inviate in una volta",
@@ -216,8 +221,8 @@ const it: Dict = {
     hdrIdle: "Inattivo",
     hdrSettings: "Impostazioni",
     attn: "Attenzione",
-    gtRandom: "Nessun gioco scelto: ne verrà usato uno casuale.",
-    creditRandom: "Accredita un gioco casuale",
+    gtRandom: "Nessun gioco scelto: si usa il più nuovo mai usato.",
+    creditRandom: "Avvia",
     badgesTitle: "I tuoi badge",
     badgeNone: "non rilevato",
     badgesNote: "Letti dal tuo profilo. I nuovi badge compaiono dopo l'aggiornamento giornaliero di Discord.",
@@ -256,7 +261,12 @@ const it: Dict = {
     etaNoStream: "senza streaming",
     etaLeft: "Mancano circa {eta}",
     unitDay: "g",
-    maxN: "max {n}"
+    maxN: "max {n}",
+    newTitle: "Giochi più nuovi",
+    newCount: "{n} nuovi dall'ultima volta",
+    newTag: "NUOVO",
+    newNote: "Data = quando il gioco è stato aggiunto a Discord. ✓ = già usato.",
+    newRefresh: "Aggiorna elenco"
 };
 
 const es: Dict = {
@@ -268,12 +278,12 @@ const es: Dict = {
     gtS1: "Opcional: busca y elige un juego. Si lo omites, se usa uno aleatorio.",
     gtS2: "Elige las horas totales y cuántas horas reclama cada petición.",
     gtS3: "Bloques grandes terminan en minutos. Bloques pequeños parecen más reales.",
-    varS1: "Se eligen juegos aleatorios del catálogo de Discord.",
+    varS1: "Primero se eligen los juegos más nuevos que aún no usaste.",
     varS2: "Cada juego recibe una sesión falsa corta.",
     varS3: "Los juegos que Discord nunca ha visto podrían no registrarse del todo.",
     stS1: "Entra a un canal de voz, ve en directo (compartir pantalla) y haz que alguien mire, vale una cuenta alt.",
     stS2: "Con espectador: Turbo, 10h por minuto. Sin él: Lento, 1h por hora real.",
-    stS3: "El Turbo no está probado: prueba con 100h y revisa tu insignia mañana.",
+    stS3: "Puede que el Turbo no se registre: prueba 100h y revisa la insignia mañana.",
     gtHoursL: "Horas a acreditar", gtHoursH: "Horas totales añadidas al juego. 5000 alcanza el nivel máximo.",
     gtChunkL: "Horas enviadas de una vez", gtChunkH: "Las horas se envían por partes. Es cuántas horas lleva cada parte (1-500). Más grande = menos partes, más rápido. Si dudas, déjalo.",
     varMinL: "Minutos por juego", varMinH: "Duración de la sesión falsa de cada juego. Con 2 basta.",
@@ -313,8 +323,8 @@ const es: Dict = {
     footer: "Telemetría de streaming portada de lawerth/discord-streamer. Tiempo de juego de Accentaro/gameSessionSpoofer.",
     errRepeated: "Detenido tras fallos repetidos", errHb: "Los heartbeats de streaming siguen fallando", hdrIdle: "Inactivo", hdrSettings: "Ajustes",
     attn: "Atención",
-    gtRandom: "Ningún juego elegido: se usará uno aleatorio.",
-    creditRandom: "Acreditar un juego aleatorio",
+    gtRandom: "Sin juego elegido: se usa el más nuevo sin usar.",
+    creditRandom: "Iniciar",
     badgesTitle: "Tus insignias",
     badgeNone: "no detectada",
     badgesNote: "Leídas de tu perfil. Las nuevas insignias aparecen tras la actualización diaria de Discord.",
@@ -353,7 +363,12 @@ const es: Dict = {
     etaNoStream: "sin streaming",
     etaLeft: "Faltan unos {eta}",
     unitDay: "d",
-    maxN: "máx. {n}"
+    maxN: "máx. {n}",
+    newTitle: "Juegos más nuevos",
+    newCount: "{n} nuevos desde la última vez",
+    newTag: "NUEVO",
+    newNote: "Fecha = cuándo se añadió el juego a Discord. ✓ = ya usado.",
+    newRefresh: "Actualizar lista"
 };
 
 const fr: Dict = {
@@ -365,12 +380,12 @@ const fr: Dict = {
     gtS1: "Facultatif : cherchez et choisissez un jeu. Sinon, un jeu aléatoire est utilisé.",
     gtS2: "Choisissez les heures totales et les heures réclamées par requête.",
     gtS3: "Les gros blocs finissent en quelques minutes. Les petits ressemblent plus à du vrai jeu.",
-    varS1: "Des jeux aléatoires du catalogue Discord sont choisis.",
+    varS1: "Les jeux les plus récents pas encore utilisés sont choisis en premier.",
     varS2: "Chaque jeu reçoit une courte session factice.",
     varS3: "Les jeux que Discord n'a jamais vus peuvent ne pas être pris en compte.",
     stS1: "Rejoignez un salon vocal, lancez un live (partage d'écran) et faites regarder quelqu'un, un alt convient.",
     stS2: "Avec spectateur : Turbo, 10h par minute. Sans : Lent, 1h par heure réelle.",
-    stS3: "Le Turbo n'est pas testé : essayez 100h et vérifiez votre badge demain.",
+    stS3: "Le Turbo peut ne pas être enregistré : essayez 100h et vérifiez le badge demain.",
     gtHoursL: "Heures à créditer", gtHoursH: "Heures totales ajoutées au jeu. 5000 atteint le palier maximal.",
     gtChunkL: "Heures envoyées d'un coup", gtChunkH: "Les heures sont envoyées par morceaux. C'est le nombre d'heures par morceau (1-500). Plus grand = moins de morceaux, plus rapide. Dans le doute, laissez.",
     varMinL: "Minutes par jeu", varMinH: "Durée de la session factice pour chaque jeu. 2 suffit.",
@@ -410,8 +425,8 @@ const fr: Dict = {
     footer: "Télémétrie de streaming portée de lawerth/discord-streamer. Temps de jeu d'Accentaro/gameSessionSpoofer.",
     errRepeated: "Arrêté après des échecs répétés", errHb: "Les heartbeats de streaming échouent en continu", hdrIdle: "Inactif", hdrSettings: "Paramètres",
     attn: "Attention",
-    gtRandom: "Aucun jeu choisi : un jeu aléatoire sera utilisé.",
-    creditRandom: "Créditer un jeu aléatoire",
+    gtRandom: "Aucun jeu choisi : le plus récent jamais utilisé.",
+    creditRandom: "Démarrer",
     badgesTitle: "Vos badges",
     badgeNone: "non détecté",
     badgesNote: "Lus depuis votre profil. Les nouveaux badges apparaissent après la mise à jour quotidienne de Discord.",
@@ -450,7 +465,12 @@ const fr: Dict = {
     etaNoStream: "sans streaming",
     etaLeft: "Il reste environ {eta}",
     unitDay: "j",
-    maxN: "max {n}"
+    maxN: "max {n}",
+    newTitle: "Jeux les plus récents",
+    newCount: "{n} nouveaux depuis la dernière fois",
+    newTag: "NOUVEAU",
+    newNote: "Date = ajout du jeu sur Discord. ✓ = déjà utilisé.",
+    newRefresh: "Actualiser la liste"
 };
 
 const de: Dict = {
@@ -462,12 +482,12 @@ const de: Dict = {
     gtS1: "Optional: Spiel suchen und wählen. Ohne Auswahl wird ein zufälliges genommen.",
     gtS2: "Gesamtstunden und Stunden pro Anfrage festlegen.",
     gtS3: "Große Blöcke sind in Minuten fertig. Kleine wirken natürlicher.",
-    varS1: "Zufällige Spiele aus Discords Katalog werden gewählt.",
+    varS1: "Zuerst werden die neuesten noch nicht genutzten Spiele gewählt.",
     varS2: "Jedes Spiel bekommt eine kurze Schein-Sitzung.",
     varS3: "Spiele, die Discord nie gesehen hat, werden evtl. nicht vollständig gezählt.",
     stS1: "Tritt einem Sprachkanal bei, geh live (Bildschirmübertragung) und lass jemanden zuschauen, ein Zweitaccount reicht.",
     stS2: "Mit Zuschauer: Turbo, 10h pro Minute. Ohne: Langsam, 1h pro echter Stunde.",
-    stS3: "Turbo ist ungetestet: erst 100h versuchen und morgen das Abzeichen prüfen.",
+    stS3: "Turbo wird evtl. nicht gezählt: erst 100h testen und morgen das Abzeichen prüfen.",
     gtHoursL: "Gutzuschreibende Stunden", gtHoursH: "Gesamtstunden für das Spiel. 5000 erreicht die höchste Stufe.",
     gtChunkL: "Stunden pro Sendung", gtChunkH: "Die Stunden werden in Teilen gesendet. So viele Stunden stecken in jedem Teil (1-500). Größer = weniger Teile, schneller. Im Zweifel so lassen.",
     varMinL: "Minuten pro Spiel", varMinH: "Länge der Schein-Sitzung je Spiel. 2 reichen.",
@@ -507,8 +527,8 @@ const de: Dict = {
     footer: "Streaming-Telemetrie von lawerth/discord-streamer. Spielzeit von Accentaro/gameSessionSpoofer.",
     errRepeated: "Nach wiederholten Fehlern gestoppt", errHb: "Streaming-Heartbeats schlagen weiter fehl", hdrIdle: "Inaktiv", hdrSettings: "Einstellungen",
     attn: "Achtung",
-    gtRandom: "Kein Spiel gewählt: es wird ein zufälliges verwendet.",
-    creditRandom: "Zufälliges Spiel gutschreiben",
+    gtRandom: "Kein Spiel gewählt: das neueste ungenutzte wird verwendet.",
+    creditRandom: "Starten",
     badgesTitle: "Deine Abzeichen",
     badgeNone: "nicht erkannt",
     badgesNote: "Aus deinem Profil gelesen. Neue Abzeichen erscheinen nach Discords täglicher Aktualisierung.",
@@ -547,7 +567,12 @@ const de: Dict = {
     etaNoStream: "ohne Streaming",
     etaLeft: "Noch etwa {eta}",
     unitDay: "T",
-    maxN: "max. {n}"
+    maxN: "max. {n}",
+    newTitle: "Neueste Spiele",
+    newCount: "{n} neu seit dem letzten Mal",
+    newTag: "NEU",
+    newNote: "Datum = wann das Spiel zu Discord hinzugefügt wurde. ✓ = schon genutzt.",
+    newRefresh: "Liste aktualisieren"
 };
 
 const ptBR: Dict = {
@@ -559,12 +584,12 @@ const ptBR: Dict = {
     gtS1: "Opcional: pesquise e escolha um jogo. Se pular, um aleatório é usado.",
     gtS2: "Defina as horas totais e quantas horas cada requisição reivindica.",
     gtS3: "Blocos grandes terminam em minutos. Blocos pequenos parecem mais reais.",
-    varS1: "Jogos aleatórios do catálogo do Discord são escolhidos.",
+    varS1: "Os jogos mais novos ainda não usados são escolhidos primeiro.",
     varS2: "Cada jogo recebe uma sessão falsa curta.",
     varS3: "Jogos que o Discord nunca viu podem não registrar por completo.",
     stS1: "Entre num canal de voz, faça uma live (compartilhar tela) e peça para alguém assistir, uma conta alt serve.",
     stS2: "Com espectador: Turbo, 10h por minuto. Sem: Lento, 1h por hora real.",
-    stS3: "O Turbo não foi testado: tente 100h primeiro e confira sua insígnia amanhã.",
+    stS3: "O Turbo pode não ser registrado: teste 100h e confira a insígnia amanhã.",
     gtHoursL: "Horas a creditar", gtHoursH: "Horas totais adicionadas ao jogo. 5000 atinge o nível máximo.",
     gtChunkL: "Horas enviadas de uma vez", gtChunkH: "As horas são enviadas em partes. É quantas horas vão em cada parte (1-500). Maior = menos partes, mais rápido. Na dúvida, deixe assim.",
     varMinL: "Minutos por jogo", varMinH: "Duração da sessão falsa de cada jogo. 2 bastam.",
@@ -604,8 +629,8 @@ const ptBR: Dict = {
     footer: "Telemetria de streaming portada de lawerth/discord-streamer. Tempo de jogo de Accentaro/gameSessionSpoofer.",
     errRepeated: "Parado após falhas repetidas", errHb: "Os heartbeats de streaming continuam falhando", hdrIdle: "Inativo", hdrSettings: "Configurações",
     attn: "Atenção",
-    gtRandom: "Nenhum jogo escolhido: será usado um aleatório.",
-    creditRandom: "Creditar um jogo aleatório",
+    gtRandom: "Sem jogo escolhido: usa o mais novo ainda não usado.",
+    creditRandom: "Iniciar",
     badgesTitle: "Suas insígnias",
     badgeNone: "não detectada",
     badgesNote: "Lidas do seu perfil. Novas insígnias aparecem após a atualização diária do Discord.",
@@ -644,7 +669,12 @@ const ptBR: Dict = {
     etaNoStream: "sem streaming",
     etaLeft: "Faltam cerca de {eta}",
     unitDay: "d",
-    maxN: "máx. {n}"
+    maxN: "máx. {n}",
+    newTitle: "Jogos mais novos",
+    newCount: "{n} novos desde a última vez",
+    newTag: "NOVO",
+    newNote: "Data = quando o jogo foi adicionado ao Discord. ✓ = já usado.",
+    newRefresh: "Atualizar lista"
 };
 
 const dict: Record<string, Dict> = { it, es, fr, de, "pt-BR": ptBR };
