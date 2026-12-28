@@ -92,6 +92,17 @@ let connection: VoiceConnection | null = null;
 let boundConnection: VoiceConnection | null = null;
 let intervalId: ReturnType<typeof setInterval> | undefined;
 let persistQueue = Promise.resolve();
+
+function startPolling() {
+    if (intervalId === undefined) intervalId = setInterval(poll, POLL_MS);
+}
+
+function stopPolling() {
+    if (intervalId !== undefined) {
+        clearInterval(intervalId);
+        intervalId = undefined;
+    }
+}
 let heldWrite: { (): void; flush(): void; } | undefined;
 
 const settings = definePluginSettings({
@@ -674,6 +685,8 @@ function poll() {
         updateDynamics(now);
 
         updateProtection(now);
+
+        if (!SelectedChannelStore.getVoiceChannelId() && !volumeHolds.size && !turnedDown.size && !mutedByUs.size && !noticeChannelId) stopPolling();
     } catch (e) {
         logger.error("poll failed", e);
     }
@@ -888,7 +901,13 @@ export default definePlugin({
             logger.error("failed to restore held volumes", e);
         }
 
-        intervalId = setInterval(poll, POLL_MS);
+        startPolling();
+    },
+
+    flux: {
+        VOICE_CHANNEL_SELECT() {
+            if (SelectedChannelStore.getVoiceChannelId()) startPolling();
+        }
     },
 
     stop() {

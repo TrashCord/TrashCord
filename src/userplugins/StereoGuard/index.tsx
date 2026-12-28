@@ -116,6 +116,17 @@ let participantBridge: ParticipantBridge | undefined;
 let bridgeChecked = false;
 let intervalId: ReturnType<typeof setInterval> | undefined;
 let lastScanAt = 0;
+
+function startPolling() {
+    if (intervalId === undefined) intervalId = setInterval(poll, POLL_MS);
+}
+
+function stopPolling() {
+    if (intervalId !== undefined) {
+        clearInterval(intervalId);
+        intervalId = undefined;
+    }
+}
 let persistQueue = Promise.resolve();
 
 const settings = definePluginSettings({
@@ -563,7 +574,10 @@ function poll() {
             connection = conn;
         }
 
-        if (!connection) return;
+        if (!connection) {
+            if (!SelectedChannelStore.getVoiceChannelId()) stopPolling();
+            return;
+        }
 
         const now = Date.now();
         const web = isWeb(connection);
@@ -806,7 +820,13 @@ export default definePlugin({
         // are never positive, so anything above zero is an old value.
         if (settings.store.threshold > 0) settings.store.threshold = -22;
 
-        intervalId = setInterval(poll, POLL_MS);
+        startPolling();
+    },
+
+    flux: {
+        VOICE_CHANNEL_SELECT() {
+            if (SelectedChannelStore.getVoiceChannelId()) startPolling();
+        }
     },
 
     stop() {
