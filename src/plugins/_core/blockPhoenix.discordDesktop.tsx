@@ -34,15 +34,15 @@ async function showPhoenixNotice() {
     if (!await window.DiscordNative?.app.canInstallPhoenix?.()) return;
 
     const openSettings = await confirmAction({
-        title: "Equicord disabled Discord Phoenix",
+        title: "TrashCord disabled Discord Phoenix",
         subtitle: (
             <>
-                Discord was going to switch you to their new client, but Equicord doesn't work there yet.
-                If you want to use Phoenix, uninstall Equicord or turn off <strong>Block Discord Phoenix</strong> in Equicord settings.
+                Discord was going to switch you to their new client, but TrashCord doesn't work there yet.
+                If you want to use Phoenix, uninstall TrashCord or turn off <strong>Block Discord Phoenix</strong> in TrashCord settings.
             </>
         ),
         cancelText: "Got it",
-        confirmText: "Open Equicord Settings",
+        confirmText: "Open TrashCord Settings",
         variant: "primary"
     });
 
@@ -54,7 +54,7 @@ async function showPhoenixNotice() {
 
 export default definePlugin({
     name: "BlockPhoenix",
-    description: "Stop Discord from switching to Phoenix, which isn't supported by Equicord",
+    description: "Stop Discord from switching to Phoenix, which isn't supported by TrashCord",
     authors: [Devs.Ven],
     required: true,
     startAt: StartAt.DOMContentLoaded,
