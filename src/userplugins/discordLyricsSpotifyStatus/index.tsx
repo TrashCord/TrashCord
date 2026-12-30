@@ -6,8 +6,9 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { getUserSettingLazy } from "@api/UserSettings";
+import { localStorage } from "@utils/localStorage";
 import definePlugin, { OptionType } from "@utils/types";
-import { RestAPI, PresenceStore, SpotifyStore, UserStore } from "@webpack/common";
+import { FluxDispatcher, PresenceStore, RestAPI, SelfPresenceStore, SpotifyStore, UserStore } from "@webpack/common";
 
 interface LyricLine {
     timeMs: number;
@@ -46,13 +47,15 @@ class LyricScheduler {
         this.startProgressMs = progressMs;
 
         const passed = this.lyrics.filter(l => l.timeMs <= progressMs);
-        if (passed.length > 0) this.scheduleLine(passed[passed.length - 1], 0);
+        const hasCurrentLine = passed.length > 0;
+        if (hasCurrentLine) this.scheduleLine(passed[passed.length - 1], 0);
 
         for (const line of this.lyrics) {
             const delay = line.timeMs - progressMs;
             if (delay <= 0) continue;
             this.scheduleLine(line, delay);
         }
+        return hasCurrentLine;
     }
 
     stop() {
@@ -61,7 +64,7 @@ class LyricScheduler {
     }
 
     restart(newProgressMs: number) {
-        this.start(newProgressMs);
+        return this.start(newProgressMs);
     }
 
     get estimatedProgressMs() {
@@ -112,29 +115,38 @@ const settings = definePluginSettings({
         default: true,
         restartNeeded: false,
     },
+    clearAfterMs: {
+        type: OptionType.SELECT,
+        description: "Let Discord remove the lyric by itself if it closes or crashes while music is playing. The time counts from the end of the song, so it never disappears while the song is still playing",
+        options: [
+            { label: "30 seconds after the song", value: 30000, default: true },
+            { label: "1 minute after the song", value: 60000 },
+            { label: "5 minutes after the song", value: 300000 },
+            { label: "15 minutes after the song", value: 900000 },
+            { label: "30 minutes after the song", value: 1800000 },
+            { label: "1 hour after the song", value: 3600000 },
+            { label: "4 hours after the song", value: 14400000 },
+            { label: "24 hours after the song", value: 86400000 },
+            { label: "Never", value: 0 },
+        ],
+        restartNeeded: false,
+    },
+    pauseWhenInvisible: {
+        type: OptionType.BOOLEAN,
+        description: "Pause the lyrics while you are invisible, since nobody can see them, and continue from the right line when you are visible again",
+        default: true,
+        restartNeeded: false,
+        onChange: () => syncPlayback(),
+    },
     checkRotatorSuite: {
         type: OptionType.BOOLEAN,
-        description: "Coordinate with Rotator Suite: prefer its On-Close status for restore when configured, leave status alone if its Cycle Status is rotating with no On-Close set, otherwise restore normally. Does nothing if Rotator Suite isn't found",
+        description: "Coordinate with Rotator Suite: prefer its On-Close status for restore when configured, just remove the lyric if its Cycle Status is rotating with no On-Close set, otherwise restore normally. Does nothing if Rotator Suite isn't found",
         default: true,
         restartNeeded: false,
     },
     detectAnyStatusRotator: {
         type: OptionType.BOOLEAN,
-        description: "Generic detection (name-independent): if any status text keeps changing on its own - any rotator plugin, script, or manual habit - back off from restoring/clearing instead of fighting it",
-        default: true,
-        restartNeeded: false,
-    },
-    pollIntervalMs: {
-        type: OptionType.SLIDER,
-        description: "Poll interval (ms) - lower = more accurate, higher = lighter on resources",
-        markers: [250, 350, 430, 500, 750, 1000, 1250, 1500, 2000],
-        default: 430,
-        stickToMarkers: true,
-        restartNeeded: false,
-    },
-    trackSwitchBoost: {
-        type: OptionType.BOOLEAN,
-        description: "Temporarily poll faster for 3s after a track switch",
+        description: "Generic detection (name-independent): if any status text keeps changing on its own - any rotator plugin, script, or manual habit - just remove the lyric and let it continue instead of restoring your old status",
         default: true,
         restartNeeded: false,
     },
@@ -160,8 +172,8 @@ const settings = definePluginSettings({
     },
 });
 
-const BOOST_POLL_INTERVAL_MS = 180;
-const TRACK_SWITCH_BOOST_WINDOW_MS = 3000;
+const TRACK_END_GRACE_MS = 1500;
+const UNKNOWN_DURATION_MS = 3600000;
 const SEEK_THRESHOLD_MS = 2000;
 const MIN_LYRIC_LENGTH = 2;
 const INSTRUMENTAL_RE = /^(\[.*\]|♪+|🎵+|\s*)$/i;
@@ -171,30 +183,92 @@ const CUSTOM_EMOJI_ANYWHERE_RE = /<a?:(\w+):(\d{15,21})>/;
 const STATUS_MARKER = "\u200B";
 const ROTATOR_SUITE_CLOSE_LS_KEY = "rs_close_v1";
 
-const CustomStatusSetting = getUserSettingLazy<{ text: string; emojiId: string; emojiName: string; expiresAtMs: string; createdAtMs: string; }>("status", "customStatus");
+interface CustomStatus {
+    text: string;
+    emojiId: string;
+    emojiName: string;
+    expiresAtMs: string;
+    createdAtMs: string;
+}
+
+const CustomStatusSetting = getUserSettingLazy<CustomStatus | undefined>("status", "customStatus");
+const PresenceSetting = getUserSettingLazy<string>("status", "status");
+const PresenceExpirySetting = getUserSettingLazy<string>("status", "statusExpiresAtMs");
+
+const PRELOADED_SETTINGS_TYPE = 1;
+let lastPresence: string | undefined;
+let unconfirmedPresence: { status: string; expiresAtMs: string; } | undefined;
+
+function isPausedByInvisible() {
+    return settings.store.pauseWhenInvisible
+        && (unconfirmedPresence?.status ?? SelfPresenceStore.getStatus()) === "invisible";
+}
+
+function keepPresenceChange(local: boolean, wasSaved: boolean) {
+    const status = PresenceSetting?.getSetting();
+    const expiresAtMs = PresenceExpirySetting?.getSetting();
+    if (!status || !expiresAtMs) return;
+    if (local) {
+        if (lastPresence !== undefined && status !== lastPresence)
+            unconfirmedPresence = { status, expiresAtMs };
+    } else if (wasSaved && unconfirmedPresence) {
+        const lost = unconfirmedPresence;
+        if (status === lost.status) {
+            unconfirmedPresence = undefined;
+        } else {
+            lastPresence = lost.status;
+            Promise.all([PresenceSetting?.updateSetting(lost.status), PresenceExpirySetting?.updateSetting(lost.expiresAtMs)])
+                .catch(err => debugLogStatus("Presence resend failed", err))
+                .finally(() => {
+                    if (unconfirmedPresence === lost) unconfirmedPresence = undefined;
+                });
+            return;
+        }
+    }
+    lastPresence = status;
+}
+
+function getLiveStatus() {
+    try {
+        return CustomStatusSetting?.getSetting();
+    } catch {}
+}
+
+function isOwnStatusLive() {
+    try {
+        return !!CustomStatusSetting?.getSetting()?.text?.includes(STATUS_MARKER);
+    } catch {
+        return lastText !== null;
+    }
+}
 
 const EXTERNAL_STATUS_ROTATORS: { plugin: string; settingKey: string; }[] = [
     { plugin: "Rotator Suite", settingKey: "statusEnabled" },
 ];
 
 const GENERIC_ROTATOR_WINDOW_MS = 20000;
-const GENERIC_ROTATOR_MIN_HITS = 2;
+const GENERIC_ROTATOR_MIN_HITS = 4;
 let lastSeenExternalStatusText: string | null = null;
 let externalStatusChangeTimestamps: number[] = [];
 
 function trackExternalStatusChanges() {
-    try {
-        const current = CustomStatusSetting?.getSetting?.();
-        const text = current?.text ?? "";
-        const isOurs = !!text && text.includes(STATUS_MARKER);
-        if (isOurs) { lastSeenExternalStatusText = null; return; }
-        if (text === (lastSeenExternalStatusText ?? "")) return;
+    if (isOwnStatusLive()) return;
+    const live = getLiveStatus();
+    if (statusManaged && live && (live.text || live.emojiName)
+        && (live.text !== originalStatus?.text || live.emojiName !== originalStatus?.emojiName || live.expiresAtMs !== originalStatus?.expiresAtMs)) {
+        originalStatus = toOriginalStatus(live);
+        saveOriginalStatus(originalStatus);
+    }
 
+    const text = live?.text ?? "";
+    if (text === lastSeenExternalStatusText) return;
+
+    if (lastSeenExternalStatusText !== null) {
         const now = Date.now();
-        externalStatusChangeTimestamps.push(now);
         externalStatusChangeTimestamps = externalStatusChangeTimestamps.filter(t => now - t <= GENERIC_ROTATOR_WINDOW_MS);
-        lastSeenExternalStatusText = text;
-    } catch {}
+        externalStatusChangeTimestamps.push(now);
+    }
+    lastSeenExternalStatusText = text;
 }
 
 function getGenericRotatorSignal(): { active: boolean; avgIntervalMs: number | null; } {
@@ -248,14 +322,16 @@ function getRotatorSuiteCloseStatus(): { text: string; emojiName: string; emojiI
 let currentTrackId: string | null = null;
 let scheduler: LyricScheduler | null = null;
 let lastProgressMs = 0;
-let lastPollTime = 0;
-let pollTimer: number | null = null;
-let pollingActive = false;
+let lastSyncTime = 0;
+let endTimer: number | undefined;
+let trackEndsAt = 0;
+let running = false;
 let trackLoadToken = 0;
-let boostUntilMs = 0;
 
 const BASE_URL = "https://lrclib.net/api";
+const MAX_CACHED_TRACKS = 25;
 const cache = new Map<string, LyricLine[] | null>();
+let lyricsRequest: AbortController | undefined;
 let cspRequested = false;
 let debugEnabled = false;
 
@@ -274,6 +350,10 @@ function clearLyricsCache(trackId?: string) {
 
 function cacheAndReturn(trackId: string, value: LyricLine[] | null) {
     cache.set(trackId, value);
+    for (const oldest of cache.keys()) {
+        if (cache.size <= MAX_CACHED_TRACKS) break;
+        cache.delete(oldest);
+    }
     return value;
 }
 
@@ -330,8 +410,10 @@ async function fetchSynced(trackName: string, artistName: string, albumName: str
         },
     ];
 
+    lyricsRequest = new AbortController();
+    const { signal } = lyricsRequest;
     for (const { endpoint, params } of attempts) {
-        const res = await fetch(`${BASE_URL}/${endpoint}?${params}`);
+        const res = await fetch(`${BASE_URL}/${endpoint}?${params}`, { signal });
         if (res.status === 404) continue;
         if (!res.ok) throw new Error(`LRCLIB HTTP ${res.status}`);
         const data = await res.json();
@@ -369,7 +451,7 @@ async function getLyrics(
         } else {
             debugLog("Fetch error", err?.message);
         }
-        return cacheAndReturn(trackId, null);
+        return null;
     }
 }
 
@@ -436,22 +518,63 @@ async function processQueue() {
     processing = false;
 }
 
+const SETTLE_WINDOW_MS = 60000;
+let settledStatus: CustomStatus | undefined;
+let settleTimer: number | undefined;
+let unconfirmedStatus: CustomStatus | undefined;
+
+function resendLostStatus() {
+    const status = unconfirmedStatus;
+    if (!status || !isOwnStatusLive() || getLiveStatus()?.text === status.text) return;
+    unconfirmedStatus = undefined;
+    CustomStatusSetting?.updateSetting(status).catch(err => debugLogStatus("Resend failed", err));
+}
+
+function reapplySettledStatus() {
+    if (isOwnStatusLive()) CustomStatusSetting?.updateSetting(settledStatus).catch(err => debugLogStatus("Reapply failed", err));
+}
+
+function stopSettling() {
+    window.clearTimeout(settleTimer);
+    FluxDispatcher.unsubscribe("USER_SETTINGS_PROTO_UPDATE", reapplySettledStatus);
+    settledStatus = undefined;
+}
+
+function guardStatus(status: CustomStatus | undefined) {
+    stopSettling();
+    unconfirmedStatus = undefined;
+    resetStatusCache();
+    lastSeenExternalStatusText = status?.text ?? "";
+    settledStatus = status;
+    FluxDispatcher.subscribe("USER_SETTINGS_PROTO_UPDATE", reapplySettledStatus);
+    settleTimer = window.setTimeout(stopSettling, SETTLE_WINDOW_MS);
+}
+
+async function settleStatus(status: CustomStatus | undefined) {
+    guardStatus(status);
+    await CustomStatusSetting?.updateSetting(status);
+}
+
 async function setCustomStatus(text: string, emojiName: string | null = null, emojiId: string | null = null) {
     const emojiKey = `${emojiName ?? ""}|${emojiId ?? ""}`;
     if (text === lastText && emojiKey === lastEmojiKey) return;
+    stopSettling();
     lastText = text;
     lastEmojiKey = emojiKey;
     const sentText = text.slice(0, 127) + STATUS_MARKER;
+    const { clearAfterMs } = settings.store;
+    const expiresAtMs = clearAfterMs ? trackEndsAt + clearAfterMs : 0;
 
     if (CustomStatusSetting) {
         try {
-            await CustomStatusSetting.updateSetting({
+            unconfirmedStatus = {
                 text: sentText,
                 emojiName: emojiName || "",
                 emojiId: emojiId || "0",
                 createdAtMs: Date.now().toString(),
-                expiresAtMs: "0",
-            });
+                expiresAtMs: String(expiresAtMs),
+            };
+            await CustomStatusSetting.updateSetting(unconfirmedStatus);
             debugLogStatus(`Status (native): ${text}`);
             return;
         } catch (err) {
@@ -459,51 +582,70 @@ async function setCustomStatus(text: string, emojiName: string | null = null, em
         }
     }
 
+    const expiresAt = expiresAtMs ? new Date(expiresAtMs).toISOString() : null;
     enqueueLatest({
-        body: { custom_status: { text: sentText, emoji_name: emojiName, emoji_id: emojiId, expires_at: null } },
-        fallbackBody: { customStatus: { text: sentText, emojiName, emojiId, expiresAt: null } },
+        body: { custom_status: { text: sentText, emoji_name: emojiName, emoji_id: emojiId, expires_at: expiresAt } },
+        fallbackBody: { customStatus: { text: sentText, emojiName, emojiId, expiresAt } },
         label: text,
     });
     void processQueue();
 }
 
 function clearCustomStatus() {
-    if (lastText === null && lastEmojiKey === null) return;
-    lastText = null;
-    lastEmojiKey = null;
-    enqueueClear({
-        body: { custom_status: null },
-        fallbackBody: { customStatus: null },
-        label: "(clear)",
+    if (!isOwnStatusLive()) {
+        if (lastText !== null) guardStatus(getLiveStatus());
+        return;
+    }
+    settleStatus(undefined).catch(err => {
+        debugLogStatus("Native clear failed, falling back to REST", err);
+        enqueueClear({
+            body: { custom_status: null },
+            fallbackBody: { customStatus: null },
+            label: "(clear)",
+        });
+        void processQueue();
     });
-    void processQueue();
 }
 
 function resetStatusCache() { lastText = null; lastEmojiKey = null; }
 
 let statusManaged = false;
-let originalStatus: { text: string; emojiName: string; emojiId: string; } | null = null;
+type OriginalStatus = Omit<CustomStatus, "createdAtMs">;
+let originalStatus: OriginalStatus | null = null;
 let statusGeneration = 0;
+
+const SAVED_STATUS_LS_KEY = "DiscordLyricsSpotifyStatus_original";
+
+function toOriginalStatus(status: OriginalStatus): OriginalStatus {
+    return { text: status.text || "", emojiName: status.emojiName || "", emojiId: status.emojiId || "0", expiresAtMs: status.expiresAtMs || "0" };
+}
+
+function saveOriginalStatus(status: OriginalStatus | null) {
+    if (status) localStorage.setItem(SAVED_STATUS_LS_KEY, JSON.stringify({ userId: UserStore.getCurrentUser()?.id, status }));
+    else localStorage.removeItem(SAVED_STATUS_LS_KEY);
+}
+
+function loadOriginalStatus(): OriginalStatus | null {
+    const saved = JSON.parse(localStorage.getItem(SAVED_STATUS_LS_KEY) ?? "null");
+    return saved && saved.userId === UserStore.getCurrentUser()?.id ? saved.status : null;
+}
 
 function captureOriginalStatusIfNeeded() {
     if (statusManaged) return;
     statusManaged = true;
     try {
-        const current = CustomStatusSetting?.getSetting?.();
-        const isOwnStatus = !!current?.text && current.text.includes(STATUS_MARKER);
+        const current = isOwnStatusLive() ? settledStatus ?? loadOriginalStatus() : getLiveStatus();
         const generic = getGenericRotatorSignal();
 
         if (generic.active) {
             originalStatus = null;
+            saveOriginalStatus(null);
             debugLogStatus(`Skipped capture - another status source appears to be cycling (~${Math.round((generic.avgIntervalMs ?? 0) / 1000)}s interval)`, current);
             return;
         }
 
-        originalStatus = (current && !isOwnStatus)
-            ? { text: current.text || "", emojiName: current.emojiName || "", emojiId: current.emojiId || "0" }
-            : null;
-
-        if (isOwnStatus) debugLogStatus("Skipped capture - current status was set by this plugin (marker found)", current);
+        originalStatus = current ? toOriginalStatus(current) : null;
+        saveOriginalStatus(originalStatus);
     } catch {
         originalStatus = null;
     }
@@ -520,30 +662,17 @@ async function restoreOriginalStatus() {
     statusManaged = false;
     originalStatus = null;
 
-    const liveNow = CustomStatusSetting?.getSetting?.();
-    const isStillOurs = !!liveNow?.text && liveNow.text.includes(STATUS_MARKER);
-    if (liveNow?.text && !isStillOurs) {
+    const liveNow = getLiveStatus();
+    if ((liveNow?.text || liveNow?.emojiName) && !isOwnStatusLive()) {
         debugLogStatus("Status was changed externally since we last set it - leaving it alone", liveNow);
-        return;
-    }
-
-    const generic = getGenericRotatorSignal();
-    if (generic.active) {
-        debugLogStatus(`Another status source appears to be cycling on its own (~${Math.round((generic.avgIntervalMs ?? 0) / 1000)}s interval) - leaving status alone`);
+        guardStatus(liveNow);
         return;
     }
 
     const closeStatus = getRotatorSuiteCloseStatus();
-    const cycleActive = isExternalStatusRotatorActive();
-
-    if (!closeStatus && cycleActive) {
-        debugLogStatus("Rotator Suite cycle is active with no On-Close configured - leaving status alone");
-        return;
-    }
-
-    const target = closeStatus
-        ? { text: closeStatus.text, emojiName: closeStatus.emojiName, emojiId: closeStatus.emojiId }
-        : snap;
+    const skipSnap = getGenericRotatorSignal().active || isExternalStatusRotatorActive()
+        || (snap !== null && snap.expiresAtMs !== "0" && Number(snap.expiresAtMs) <= Date.now());
+    const target = closeStatus ? { ...closeStatus, expiresAtMs: "0" } : skipSnap ? null : snap;
 
     if (!target || (!target.text && !target.emojiName && (!target.emojiId || target.emojiId === "0"))) {
         if (myGeneration === statusGeneration) clearCustomStatus();
@@ -552,18 +681,9 @@ async function restoreOriginalStatus() {
 
     debugLogStatus(closeStatus ? "Restoring using Rotator Suite On-Close status" : "Restoring captured original status", target);
 
-    lastText = target.text || null;
-    lastEmojiKey = `${target.emojiName || ""}|${(target.emojiId && target.emojiId !== "0") ? target.emojiId : ""}`;
-
     if (CustomStatusSetting) {
         try {
-            await CustomStatusSetting.updateSetting({
-                text: target.text,
-                emojiName: target.emojiName,
-                emojiId: target.emojiId,
-                createdAtMs: Date.now().toString(),
-                expiresAtMs: "0",
-            });
+            await settleStatus({ ...target, createdAtMs: Date.now().toString() });
             debugLogStatus("Restored previous status (native)", target);
 
             if (myGeneration !== statusGeneration) {
@@ -582,10 +702,11 @@ async function restoreOriginalStatus() {
         return;
     }
 
+    const expiresAt = target.expiresAtMs !== "0" ? new Date(Number(target.expiresAtMs)).toISOString() : null;
     const restEmojiId = target.emojiId && target.emojiId !== "0" ? target.emojiId : null;
     enqueueLatest({
-        body: { custom_status: { text: target.text || null, emoji_name: target.emojiName || null, emoji_id: restEmojiId, expires_at: null } },
-        fallbackBody: { customStatus: { text: target.text || null, emojiName: target.emojiName || null, emojiId: restEmojiId, expiresAt: null } },
+        body: { custom_status: { text: target.text || null, emoji_name: target.emojiName || null, emoji_id: restEmojiId, expires_at: expiresAt } },
+        fallbackBody: { customStatus: { text: target.text || null, emojiName: target.emojiName || null, emojiId: restEmojiId, expiresAt } },
         label: "(restore previous status)",
     });
     void processQueue();
@@ -601,13 +722,6 @@ function buildTrackId(state: any) {
     const title = state.track?.name ?? "";
     const artist = state.track?.artists?.map((a: any) => a.name).join(", ") ?? "";
     return `${title}::${artist}`.toLowerCase().replace(/\s+/g, "-");
-}
-
-function getActivePlayerState(): any | null {
-    const active = SpotifyStore.getActiveSocketAndDevice?.();
-    const accountId = active?.socket?.accountId;
-    if (!accountId) return null;
-    return SpotifyStore.getPlayerState?.(accountId) ?? null;
 }
 
 function getTrackFromPresence(): SpotifyTrackState | null {
@@ -628,7 +742,7 @@ function getTrackFromPresence(): SpotifyTrackState | null {
     const fallbackTrackId = `${spotifyActivity.details || ""}::${spotifyActivity.state || ""}`;
 
     return {
-        isPlaying: durationMs > 0 ? now < (end + 1500) : true,
+        isPlaying: durationMs > 0 ? now < (end + TRACK_END_GRACE_MS) : true,
         trackId: spotifyActivity.sync_id || fallbackTrackId,
         trackName: spotifyActivity.details || "",
         artistName: spotifyActivity.state || "",
@@ -639,8 +753,10 @@ function getTrackFromPresence(): SpotifyTrackState | null {
 }
 
 function getCurrentTrack(): SpotifyTrackState | null {
-    const state = getActivePlayerState();
-    if (!state?.track) return getTrackFromPresence();
+    const accountId = SpotifyStore.getActiveSocketAndDevice?.()?.socket?.accountId;
+    if (!accountId) return getTrackFromPresence();
+    const state: any = SpotifyStore.getPlayerState(accountId);
+    if (!state?.track) return null;
 
     const durationMs = state.track.duration ?? 0;
     const progressMs = clamp(Date.now() - state.startTime, 0, durationMs);
@@ -691,13 +807,8 @@ function normalizeLyricLine(line: LyricLine): { text: string; emojiName: string 
     return { text: text.slice(0, 128), emojiName: prefix.emojiName, emojiId: prefix.emojiId };
 }
 
-function getNextPollDelayMs() {
-    const base = settings.store.pollIntervalMs ?? 500;
-    if (!settings.store.trackSwitchBoost) return base;
-    return Date.now() < boostUntilMs ? BOOST_POLL_INTERVAL_MS : base;
-}
-
 function stopScheduler() {
+    lyricsRequest?.abort();
     if (!scheduler) return;
     scheduler.stop();
     scheduler = null;
@@ -711,9 +822,7 @@ function onLineChange(line: LyricLine) {
 function resetRuntimeState() {
     currentTrackId = null;
     lastProgressMs = 0;
-    lastPollTime = 0;
-    trackLoadToken = 0;
-    boostUntilMs = 0;
+    lastSyncTime = 0;
     statusManaged = false;
     originalStatus = null;
 }
@@ -732,7 +841,7 @@ function shouldIgnore(loadToken: number, trackId: string) {
     return loadToken !== trackLoadToken || currentTrackId !== trackId;
 }
 
-async function handleTrackChange(track: SpotifyTrackState, now: number) {
+async function handleTrackChange(track: SpotifyTrackState) {
     debugLog("Track changed", { from: currentTrackId, to: track.trackId, name: track.trackName });
 
     stopScheduler();
@@ -740,8 +849,6 @@ async function handleTrackChange(track: SpotifyTrackState, now: number) {
     currentTrackId = track.trackId;
     const loadToken = ++trackLoadToken;
     const requestStartedAt = Date.now();
-
-    if (settings.store.trackSwitchBoost) boostUntilMs = now + TRACK_SWITCH_BOOST_WINDOW_MS;
 
     try {
         captureOriginalStatusIfNeeded();
@@ -782,65 +889,55 @@ async function handleTrackChange(track: SpotifyTrackState, now: number) {
 }
 
 function syncSchedulerDrift(track: SpotifyTrackState, now: number) {
-    if (!scheduler || lastPollTime <= 0) return;
-    const drift = Math.abs(track.progressMs - (lastProgressMs + (now - lastPollTime)));
+    if (lastSyncTime <= 0) return;
+    const drift = Math.abs(track.progressMs - (lastProgressMs + (now - lastSyncTime)));
     if (drift <= SEEK_THRESHOLD_MS) return;
     debugLog("Drift detected, resyncing", { drift, progress: track.progressMs });
-    scheduler.restart(track.progressMs + (settings.store.syncOffsetMs ?? 50));
+    resetStatusCache();
+    if (!scheduler?.restart(track.progressMs + (settings.store.syncOffsetMs ?? 50))) setFallbackTrackStatus(track);
 }
 
-async function poll() {
+function releaseStatus() {
+    saveOriginalStatus(null);
+    if (shouldRestoreStatus()) {
+        void restoreOriginalStatus();
+    } else {
+        statusManaged = false;
+        if (settings.store.clearOnStop) clearCustomStatus();
+    }
+}
+
+function syncPlayback() {
+    if (!running) return;
     const track = getCurrentTrack();
     const now = Date.now();
 
-    trackExternalStatusChanges();
-
-    if (!track?.isPlaying) {
+    if (!track?.isPlaying || isPausedByInvisible()) {
+        window.clearTimeout(endTimer);
         if (currentTrackId !== null) {
             stopScheduler();
             currentTrackId = null;
-            if (shouldRestoreStatus()) {
-                void restoreOriginalStatus();
-            } else if (settings.store.clearOnStop) {
-                clearCustomStatus();
-            }
+            releaseStatus();
         }
-        lastPollTime = now;
+        lastSyncTime = now;
         return;
     }
 
+    const remainingMs = track.durationMs - track.progressMs;
+    trackEndsAt = now + (track.durationMs > 0 ? remainingMs : UNKNOWN_DURATION_MS);
+    if (remainingMs > 0) {
+        window.clearTimeout(endTimer);
+        endTimer = window.setTimeout(syncPlayback, remainingMs + TRACK_END_GRACE_MS + 50);
+    }
+
     if (track.trackId !== currentTrackId) {
-        void handleTrackChange(track, now);
+        void handleTrackChange(track);
     } else {
         syncSchedulerDrift(track, now);
     }
 
     lastProgressMs = track.progressMs;
-    lastPollTime = now;
-}
-
-function startPolling() {
-    stopPolling();
-    resetRuntimeState();
-    stopScheduler();
-    resetStatusCache();
-    setLyricsDebugMode(settings.store.debugMode);
-    setStatusDebugMode(settings.store.debugMode);
-    pollingActive = true;
-
-    const loop = async () => {
-        if (!pollingActive) return;
-        await poll();
-        if (!pollingActive) return;
-        pollTimer = window.setTimeout(() => void loop(), getNextPollDelayMs());
-    };
-
-    void loop();
-}
-
-function stopPolling() {
-    pollingActive = false;
-    if (pollTimer !== null) { window.clearTimeout(pollTimer); pollTimer = null; }
+    lastSyncTime = now;
 }
 
 function forceRefresh() {
@@ -848,34 +945,66 @@ function forceRefresh() {
     clearLyricsCache(currentTrackId);
     trackLoadToken++;
     currentTrackId = null;
-    void poll();
+    syncPlayback();
 }
 
 export default definePlugin({
     name: "DiscordLyricsSpotifyStatus",
     description: "Shows synced Spotify lyrics as your Discord custom status in real time - by Naxiwow (github.com/Naxiwow)",
     authors: [{ name: "Naxiwow", id: 875342291001278504n }, { name: "zfrancesck1", id: 456195985404592149n }],
-    tags: ["Spotify", "Media", "Appearance", "Customisation"],
+    tags: ["Spotify","Media","Appearance","Customisation"],
     enabledByDefault: false,
     requiresRestart: false,
+    dependencies: ["UserSettingsAPI"],
     settings,
+
+    flux: {
+        SELF_PRESENCE_STORE_UPDATE: syncPlayback,
+        USER_SETTINGS_PROTO_UPDATE({ settings: { type }, local, wasSaved }) {
+            if (type !== PRELOADED_SETTINGS_TYPE) return;
+            trackExternalStatusChanges();
+            resendLostStatus();
+            keepPresenceChange(local, wasSaved);
+        },
+        CONNECTION_OPEN() {
+            if (currentTrackId === null) {
+                const saved = loadOriginalStatus();
+                const live = getLiveStatus();
+                if (isOwnStatusLive() || (saved && !live?.text && !live?.emojiName)) {
+                    originalStatus = settledStatus ?? saved;
+                    releaseStatus();
+                } else saveOriginalStatus(null);
+            }
+            lastSeenExternalStatusText = null;
+            trackExternalStatusChanges();
+            syncPlayback();
+        },
+    },
 
     start() {
         void initLyricsNetworkAccess();
         (globalThis as any).discordLyricsSpotifyStatusForceRefresh = forceRefresh;
-        startPolling();
+        resetRuntimeState();
+        resetStatusCache();
+        setLyricsDebugMode(settings.store.debugMode);
+        setStatusDebugMode(settings.store.debugMode);
+        trackExternalStatusChanges();
+        lastPresence = undefined;
+        unconfirmedPresence = undefined;
+        running = true;
+        SpotifyStore.addChangeListener(syncPlayback);
+        syncPlayback();
     },
 
     stop() {
-        stopPolling();
+        running = false;
+        SpotifyStore.removeChangeListener(syncPlayback);
+        window.clearTimeout(endTimer);
         stopScheduler();
+        clearLyricsCache();
         currentTrackId = null;
         trackLoadToken++;
         delete (globalThis as any).discordLyricsSpotifyStatusForceRefresh;
-        if (shouldRestoreStatus()) {
-            void restoreOriginalStatus();
-        } else if (settings.store.clearOnStop) {
-            clearCustomStatus();
-        }
+        releaseStatus();
     },
 });

@@ -7,9 +7,9 @@
 import { isPluginEnabled } from "@api/PluginManager";
 import { SettingsStore } from "@api/Settings";
 import PinDMs from "@plugins/pinDms";
-import { DEFAULT_CHUNK_SIZE } from "@plugins/pinDms/constants";
 import { init } from "@plugins/pinDms/data";
 
+const DEFAULT_CHUNK_SIZE = 256;
 const KEYS = ["active", "hideInterface", "manualMode", "enabled", "streamerMode", "blacklistedGuilds"] as const;
 
 export function installPinDmsPrivacy(isInterfaceHidden: () => boolean) {
