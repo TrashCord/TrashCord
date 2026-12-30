@@ -106,7 +106,9 @@ let replayEpoch = 0;
 let recEpoch = 0;
 let replayTask: Promise<boolean> | null = null;
 let recTask: Promise<boolean> | null = null;
-let stopping = false;
+let stopTask: Promise<void> | null = null;
+let recKind: "record" | "auto" | null = null;
+let renewTimer: ReturnType<typeof setTimeout> | undefined;
 let testing = false;
 let chunks: Blob[] = [];
 let pendingWrites: Promise<void> = Promise.resolve();
@@ -126,7 +128,7 @@ export function getMicLabel(): string {
 }
 
 export function getRecordingKind(): "record" | "auto" | null {
-    return rec?.kind ?? null;
+    return recKind;
 }
 
 export function getRecordingStart(): number {
@@ -134,7 +136,7 @@ export function getRecordingStart(): number {
 }
 
 export function isCurrentlyRecording(): boolean {
-    return rec !== null;
+    return rec !== null && !stopTask;
 }
 
 function readMuted(): boolean {
@@ -169,7 +171,8 @@ function applyLevels() {
 }
 
 function renewAll() {
-    inputs.forEach(input => { void renew(input); });
+    clearTimeout(renewTimer);
+    renewTimer = setTimeout(() => inputs.forEach(input => { void renew(input); }), 400);
 }
 
 function onMediaChange() {
@@ -197,6 +200,7 @@ function watch() {
         store.addChangeListener(onMediaChange);
         navigator.mediaDevices.addEventListener("devicechange", renewAll);
     } else {
+        clearTimeout(renewTimer);
         store.removeChangeListener(onMediaChange);
         navigator.mediaDevices.removeEventListener("devicechange", renewAll);
     }
@@ -688,7 +692,7 @@ export async function testMic(common: Common, p: Profile): Promise<string> {
 
     try {
         input = await openInput(common, { ...p, video: false, mic: true, others: false }, 48000, () => true);
-        if (!input) return "Microphone unavailable";
+        if (!input) throw new Error("no input");
 
         input.micGain?.gain.setValueAtTime(levels.micVolume / 100, input.ctx.currentTime);
 
@@ -696,14 +700,12 @@ export async function testMic(common: Common, p: Profile): Promise<string> {
         const parts: Blob[] = [];
 
         const finished = new Promise<void>(resolve => {
-            recorder.ondataavailable = e => {
-                if (e.data.size) parts.push(e.data);
-                if (parts.length >= 4 && recorder.state === "recording") recorder.stop();
-            };
+            recorder.ondataavailable = e => { parts.push(e.data); };
             recorder.onstop = () => resolve();
         });
 
-        recorder.start(1000);
+        recorder.start();
+        setTimeout(() => { if (recorder.state !== "inactive") recorder.stop(); }, 4000);
         await finished;
 
         const url = URL.createObjectURL(new Blob(parts, { type: "audio/webm" }));
@@ -718,7 +720,8 @@ export async function testMic(common: Common, p: Profile): Promise<string> {
 
         return input.label;
     } catch {
-        return "Test failed";
+        showToast({ text: "Microphone test failed.", variant: "critical" });
+        return "";
     } finally {
         closeInput(input);
         testing = false;
@@ -726,7 +729,9 @@ export async function testMic(common: Common, p: Profile): Promise<string> {
 }
 
 export async function startReplay(common: Common, p: Profile, seconds: number): Promise<boolean> {
+    const my = replayEpoch;
     while (replayTask) await replayTask.catch(() => false);
+    if (my !== replayEpoch) return false;
     if (replay) return true;
 
     replayTask = runReplay(common, p, seconds);
@@ -756,7 +761,11 @@ async function runReplay(common: Common, p: Profile, seconds: number): Promise<b
             kbps: p.audioKbps,
             fps: p.fps,
             videoKbps: p.videoKbps,
-            format: p.videoFormat
+            format: p.videoFormat,
+            onFail: () => {
+                stopReplay();
+                showToast({ text: "Shadowplay stopped because of an audio error. It restarts with the next call.", variant: "critical" });
+            }
         });
 
         if (!started) {
@@ -787,9 +796,11 @@ function handleChunk(blob: Blob, streamMode: boolean, native: any) {
 
     if (streamMode) {
         pendingWrites = pendingWrites.then(async () => {
+            let ok = false;
             try {
-                await native.appendRecordingChunk(new Uint8Array(await blob.arrayBuffer()));
+                ok = await native.appendRecordingChunk(new Uint8Array(await blob.arrayBuffer()));
             } catch { }
+            if (!ok) void stopRecording();
         });
         return;
     }
@@ -798,14 +809,17 @@ function handleChunk(blob: Blob, streamMode: boolean, native: any) {
 }
 
 export async function startRecording(kind: "record" | "auto", common: Common, p: Profile): Promise<boolean> {
-    while (recTask) await recTask.catch(() => false);
-    if (rec) return false;
+    const my = recEpoch;
+    while (recTask || stopTask) await (recTask ?? stopTask);
+    if (rec || my !== recEpoch) return false;
 
+    recKind = kind;
     recTask = runRecording(kind, common, p);
     try {
         return await recTask;
     } finally {
         recTask = null;
+        if (!rec) recKind = null;
     }
 }
 
@@ -857,7 +871,7 @@ async function runRecording(kind: "record" | "auto", common: Common, p: Profile)
 
         recorder.ondataavailable = e => handleChunk(e.data, streamMode, native);
         recorder.onstop = () => {
-            if (rec && !stopping) void stopRecording();
+            void stopRecording();
         };
         recorder.start(input.video ? 5000 : 10000);
 
@@ -869,24 +883,24 @@ async function runRecording(kind: "record" | "auto", common: Common, p: Profile)
         return false;
     } finally {
         if (!ok) {
-            if (streamMode) Promise.resolve(native?.abortStreamRecording?.()).catch(() => { });
             closeInput(input);
+            if (streamMode) await Promise.resolve(native?.abortStreamRecording?.()).catch(() => { });
         }
     }
 }
 
 export function stopRecording(): Promise<void> {
     const r = rec;
-    if (!r || stopping) return Promise.resolve();
-    stopping = true;
+    if (!r || stopTask) return stopTask ?? Promise.resolve();
 
     const elapsed = Date.now() - r.startMs;
     const mimeType = r.recorder.mimeType || "audio/webm";
     const native = getNative();
 
-    return new Promise<void>(resolve => {
+    stopTask = new Promise<void>(resolve => {
         const finish = async () => {
             let result: SaveResult | null = null;
+            closeInput(r.input);
 
             try {
                 await pendingWrites;
@@ -905,9 +919,9 @@ export function stopRecording(): Promise<void> {
             } finally {
                 r.recorder.ondataavailable = null;
                 r.recorder.onstop = null;
-                closeInput(r.input);
                 rec = null;
-                stopping = false;
+                recKind = null;
+                stopTask = null;
                 chunks = [];
                 pendingWrites = Promise.resolve();
 
@@ -930,6 +944,9 @@ export function stopRecording(): Promise<void> {
             void finish();
         }
     });
+
+    emitState();
+    return stopTask;
 }
 
 export async function stopRecordingAll(): Promise<void> {

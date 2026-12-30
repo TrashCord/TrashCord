@@ -17,6 +17,7 @@ export interface ReplayConfig {
     fps: number;
     videoKbps: number;
     format: string;
+    onFail(): void;
 }
 
 export interface ClipResult {
@@ -39,6 +40,7 @@ interface Source {
 
 const MAX_VIDEO_BYTES = 536870912;
 const KEEP_US = 3000000;
+const KEY_US = 2000000;
 const GONE: Entry = { data: new Uint8Array(0), time: 0, dur: 0, key: false };
 
 const AVC_LEVELS: Array<[string, number, number, number]> = [
@@ -112,6 +114,8 @@ let aReader: ReadableStreamDefaultReader<any> | null = null;
 let aEncoder: AudioEncoder | null = null;
 let vReader: ReadableStreamDefaultReader<any> | null = null;
 let vEncoder: VideoEncoder | null = null;
+let vTrack: MediaStreamTrack | null = null;
+let vNext = 0;
 let head: Uint8Array | undefined;
 let vDesc: Uint8Array | undefined;
 let vCodec: "avc" | "vp8" | "vp9" = "vp8";
@@ -183,17 +187,22 @@ function onVideoChunk(chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata
     newestVideo = time;
 
     video.trim(e => video.bytes > MAX_VIDEO_BYTES || (limitUs > 0 && newestVideo - e.time > limitUs + KEEP_US));
+    if (limitUs === 0) audio.trim(e => e.time + e.dur < video.list[video.first].time);
 }
 
-function createAudioEncoder(my: number, rate: number, count: number, bitrate: number): AudioEncoder | null {
+function failRewind(my: number, cfg: ReplayConfig) {
+    if (my !== token) return;
+    stopRewind();
+    cfg.onFail();
+}
+
+function createAudioEncoder(my: number, rate: number, count: number, cfg: ReplayConfig): AudioEncoder | null {
     try {
         const enc = new AudioEncoder({
             output: onAudioPacket,
-            error: () => {
-                if (my === token) stopRewind();
-            }
+            error: () => failRewind(my, cfg)
         });
-        enc.configure({ codec: "opus", sampleRate: rate, numberOfChannels: count, bitrate });
+        enc.configure({ codec: "opus", sampleRate: rate, numberOfChannels: count, bitrate: cfg.kbps * 1000 });
         return enc;
     } catch {
         return null;
@@ -223,14 +232,17 @@ async function createVideoEncoder(my: number, frame: VideoFrame, cfg: ReplayConf
         ? [vp8]
         : cfg.format === "mp4" ? [...avc, vp9, vp8] : [...avc, vp8];
 
-    for (const config of candidates) {
+    for (; vNext < candidates.length; vNext++) {
+        const config = candidates[vNext];
         try {
             if (!(await VideoEncoder.isConfigSupported(config)).supported) continue;
 
             const enc = new VideoEncoder({
                 output: onVideoChunk,
                 error: () => {
-                    if (my === token) dropVideo();
+                    if (my !== token || enc !== vEncoder) return;
+                    vNext++;
+                    resetVideo();
                 }
             });
             enc.configure(config);
@@ -246,7 +258,7 @@ async function createVideoEncoder(my: number, frame: VideoFrame, cfg: ReplayConf
     return null;
 }
 
-async function pumpAudio(my: number, rd: ReadableStreamDefaultReader<any>, bitrate: number) {
+async function pumpAudio(my: number, rd: ReadableStreamDefaultReader<any>, cfg: ReplayConfig) {
     let enc: AudioEncoder | null = null;
 
     try {
@@ -254,72 +266,70 @@ async function pumpAudio(my: number, rd: ReadableStreamDefaultReader<any>, bitra
             const { done, value } = await rd.read();
             if (done || !value) break;
 
-            if (my !== token) {
-                value.close();
-                break;
-            }
+            try {
+                if (my !== token) return;
 
-            if (!enc) {
-                aBase = value.timestamp;
-                aAnchor = nowUs();
-                sampleRate = value.sampleRate;
-                channels = value.numberOfChannels;
-                enc = createAudioEncoder(my, sampleRate, channels, bitrate);
                 if (!enc) {
-                    value.close();
-                    stopRewind();
-                    break;
+                    aBase = value.timestamp;
+                    aAnchor = nowUs();
+                    sampleRate = value.sampleRate;
+                    channels = value.numberOfChannels;
+                    enc = createAudioEncoder(my, sampleRate, channels, cfg);
+                    if (!enc) break;
+                    aEncoder = enc;
                 }
-                aEncoder = enc;
-            }
 
-            enc.encode(value);
-            value.close();
+                enc.encode(value);
+            } finally {
+                value.close();
+            }
         }
-    } catch {
-        if (my === token) stopRewind();
-    }
+    } catch { }
+
+    failRewind(my, cfg);
 }
 
 async function pumpVideo(my: number, rd: ReadableStreamDefaultReader<any>, cfg: ReplayConfig) {
-    let enc: VideoEncoder | null = null;
-    let count = 0;
-    const every = Math.max(1, Math.round(cfg.fps * 2));
+    let started = false;
+    let lastKey = 0;
 
     try {
         for (; ;) {
             const { done, value } = await rd.read();
             if (done || !value) break;
 
-            if (my !== token) {
-                value.close();
-                break;
-            }
+            try {
+                if (my !== token) return;
 
-            if (!enc) {
-                vBase = value.timestamp;
-                vAnchor = nowUs();
-                enc = await createVideoEncoder(my, value, cfg);
-                if (!enc || my !== token) {
-                    value.close();
-                    enc?.close();
-                    if (my === token) dropVideo();
-                    break;
+                if (!started) {
+                    started = true;
+                    vBase = value.timestamp;
+                    vAnchor = nowUs();
                 }
-                vEncoder = enc;
-            }
 
-            if (enc.encodeQueueSize > 4) {
+                const fresh = !vEncoder;
+                if (!vEncoder) {
+                    const enc = await createVideoEncoder(my, value, cfg);
+                    if (my !== token) {
+                        enc?.close();
+                        return;
+                    }
+                    if (!enc) break;
+                    vEncoder = enc;
+                }
+
+                if (vEncoder.encodeQueueSize > 4) continue;
+
+                const keyFrame = fresh || value.timestamp - lastKey >= KEY_US;
+                if (keyFrame) lastKey = value.timestamp;
+                vEncoder.encode(value, { keyFrame });
+            } finally {
                 value.close();
-                continue;
             }
-
-            enc.encode(value, { keyFrame: count++ % every === 0 });
-            value.close();
         }
-    } catch {
-        if (my === token) dropVideo();
-    }
+    } catch { }
+
+    if (my === token) dropVideo();
 }
 
 function dropVideo() {
@@ -327,6 +337,12 @@ function dropVideo() {
     vReader = null;
     if (rd) rd.cancel().catch(() => { });
 
+    vTrack?.stop();
+    vTrack = null;
+    resetVideo();
+}
+
+function resetVideo() {
     const enc = vEncoder;
     vEncoder = null;
     if (enc && enc.state !== "closed") {
@@ -355,11 +371,12 @@ export function startRewind(cfg: ReplayConfig): boolean {
         aReader = new Processor({ track, maxBufferSize: 256 }).readable.getReader();
 
         const my = ++token;
-        void pumpAudio(my, aReader!, cfg.kbps * 1000);
+        void pumpAudio(my, aReader!, cfg);
 
         const videoTrack = cfg.video?.getVideoTracks()[0];
         if (videoTrack && typeof VideoEncoder !== "undefined") {
-            video.reset();
+            vTrack = videoTrack;
+            vNext = 0;
             vReader = new Processor({ track: videoTrack, maxBufferSize: 3 }).readable.getReader();
             void pumpVideo(my, vReader!, cfg);
         }

@@ -16,6 +16,7 @@ import { detectContainer, FIX_HEAD_BYTES, type HeadPatch, patchMp4Head, patchWeb
 interface SaveResult {
     status: "saved" | "canceled" | "error";
     path?: string;
+    partial?: boolean;
 }
 
 const SAVE_FILTERS = [
@@ -242,6 +243,11 @@ export async function finalizeStreamRecording(
     try {
         await closeStream(stream);
 
+        if (!(await stat(sourcePath)).size) {
+            await unlink(sourcePath).catch(() => { });
+            return { status: "error" };
+        }
+
         const safeName = path.basename(filename);
         const folder = resolveFolder(folderPath, sub);
         let destPath: string;
@@ -264,7 +270,7 @@ export async function finalizeStreamRecording(
         }
 
         await placeFile(sourcePath, destPath, durationMs);
-        return { status: "saved", path: destPath };
+        return { status: "saved", path: destPath, partial: !!stream?.errored };
     } catch {
         return { status: "error" };
     }
@@ -352,10 +358,18 @@ export async function beginClip(_event: IpcMainInvokeEvent, folderPath: string |
         await dropClip(false);
         const folder = resolveFolder(folderPath, "Clips");
         await mkdir(folder, { recursive: true });
-        const destPath = path.join(folder, path.basename(filename));
-        clipHandle = await open(destPath, "w");
-        clipPath = destPath;
-        return destPath;
+        const { name, ext } = path.parse(filename);
+
+        for (let i = 1; ; i++) {
+            const destPath = path.join(folder, i > 1 ? `${name} (${i})${ext}` : name + ext);
+            try {
+                clipHandle = await open(destPath, "wx");
+                clipPath = destPath;
+                return destPath;
+            } catch (e) {
+                if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+            }
+        }
     } catch {
         return null;
     }

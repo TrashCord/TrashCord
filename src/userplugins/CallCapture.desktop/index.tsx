@@ -723,6 +723,10 @@ function isBlacklistedUserInChannel(channelId: string): boolean {
     return list.some(id => states[id] !== undefined);
 }
 
+function isBlocked(): boolean {
+    return !!lastChannelId && isBlacklistedUserInChannel(lastChannelId);
+}
+
 function openSettings(): void {
     openPluginModal(CallCapturePlugin);
 }
@@ -785,7 +789,9 @@ async function clip(channelId?: string) {
 }
 
 async function record(kind: "record" | "auto") {
+    const channelId = lastChannelId;
     await sound(kind === "auto" ? "autoStart" : "recordStart");
+    if (!unsubscribe || isBlocked() || (kind === "auto" ? lastChannelId !== channelId : !allowedRecord())) return;
     if (await startRecording(kind, readCommon(), readProfile(kind))) say("Recording started", getMicLabel());
 }
 
@@ -805,7 +811,7 @@ async function toggleRecord() {
         return;
     }
 
-    if (lastChannelId && isBlacklistedUserInChannel(lastChannelId)) {
+    if (isBlocked()) {
         fail("Blacklisted user in channel.");
         return;
     }
@@ -814,7 +820,8 @@ async function toggleRecord() {
 }
 
 function handleSaved(result: SaveResult) {
-    if (result.status === "saved") {
+    if (result.partial) fail("The disk stopped accepting data, so only part of the recording was saved.");
+    else if (result.status === "saved") {
         say("Recording saved", "", result.path);
         void sound("recordSaved");
     }
@@ -974,7 +981,7 @@ function syncButtons() {
 
 async function ensureReplay() {
     const s = settings.store;
-    if (s.replayEnabled && !isRewinding()) await startReplay(readCommon(), readProfile("replay"), s.replaySeconds);
+    if (s.replayEnabled && !isRewinding() && !isBlocked()) await startReplay(readCommon(), readProfile("replay"), s.replaySeconds);
 }
 
 async function syncCapture() {
@@ -997,7 +1004,7 @@ async function beginCall(channelId: string) {
 }
 
 async function recover() {
-    if (isCurrentlyRecording()) return;
+    await stopRecording();
 
     const files: string[] = (await Promise.resolve(getNative()?.recoverRecordings?.()).catch(() => [])) ?? [];
     if (files.length) say("Recovered recordings", `${files.length} from the last session`, files[0]);
@@ -1011,13 +1018,14 @@ async function handleVoiceChannelSelect(e: any) {
     lastChannelId = next;
     emitState();
 
+    const s = settings.store;
     if (previous) {
-        const s = settings.store;
         if (!s.replayOutsideCalls) stopReplay();
-        if (!s.recordOutsideCalls) await stopRecordingAll();
+        if (!s.recordOutsideCalls || getRecordingKind() === "auto") void stopRecordingAll();
     }
 
-    if (next && lastChannelId === next) await beginCall(next);
+    if (next) await beginCall(next);
+    else if (s.replayOutsideCalls) await ensureReplay();
 }
 
 function handleRtcState(e: any) {
@@ -1041,8 +1049,8 @@ async function handleVoiceStateUpdates(e: any) {
             continue;
         }
 
-        if (list.length > 0 && (isRewinding() || isCurrentlyRecording()) && update.channelId === lastChannelId && list.includes(update.userId)) {
-            fail("Blacklisted user in channel.");
+        if (update.channelId === lastChannelId && list.includes(update.userId)) {
+            if (isRewinding() || isCurrentlyRecording()) fail("Blacklisted user in channel.");
             await stopAll();
             return;
         }

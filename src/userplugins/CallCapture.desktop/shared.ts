@@ -41,6 +41,7 @@ export interface Common extends Levels {
 export interface SaveResult {
     status: "saved" | "canceled" | "error";
     path?: string;
+    partial?: boolean;
 }
 
 const listeners = new Set<() => void>();

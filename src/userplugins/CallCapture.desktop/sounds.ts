@@ -94,6 +94,7 @@ export function playSound(kind: SoundKind, volume: number, sinkId?: string): Pro
             }
 
             last.onended = finish;
+            setTimeout(finish, 1500);
             ctx.resume().then(() => { if (ctx.state !== "running") finish(); }).catch(finish);
         } catch {
             resolve();
