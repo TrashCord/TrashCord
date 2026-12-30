@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:09090d,50:7f1d1d,100:dc2626&height=200&section=header&text=discordLyricsSpotifyStatus&fontSize=46&fontColor=f5f5f5&animation=fadeIn&fontAlignY=38&desc=Enhanced%20Equicord%20fork&descAlignY=58&descSize=16&descColor=a3a3a3" width="100%"/>
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:09090d,50:7f1d1d,100:dc2626&height=200&section=header&text=discordLyricsSpotifyStatus&fontSize=46&fontColor=f5f5f5&animation=fadeIn&fontAlignY=38&desc=TrashCord%20version&descAlignY=58&descSize=16&descColor=a3a3a3" width="100%"/>
 
 <br/>
 
-[![Equicord](https://img.shields.io/badge/Equicord-dc2626?style=for-the-badge&logo=discord&logoColor=white&labelColor=09090d)](https://github.com/Equicord/Equicord)
+[![TrashCord](https://img.shields.io/badge/TrashCord-dc2626?style=for-the-badge&logo=discord&logoColor=white&labelColor=09090d)](https://github.com/TrashCord/TrashCord)
 [![Original](https://img.shields.io/badge/Original-dc2626?style=for-the-badge&logo=github&logoColor=white&labelColor=09090d)](https://github.com/Shiin2ii/discordLyricsSpotifyStatus)
-[![GitHub](https://img.shields.io/badge/GitHub-dc2626?style=for-the-badge&logo=github&logoColor=white&labelColor=09090d)](https://github.com/Naxiwow)
+[![Naxiwow](https://img.shields.io/badge/Naxiwow-dc2626?style=for-the-badge&logo=github&logoColor=white&labelColor=09090d)](https://github.com/Naxiwow)
 
 </div>
 
@@ -14,14 +14,29 @@
 
 ## About
 
-Enhanced fork of [Shiin2ii/discordLyricsSpotifyStatus](https://github.com/Shiin2ii/discordLyricsSpotifyStatus) for [Equicord](https://github.com/Equicord/Equicord).
+Shows the synced lyrics of the song you are playing on Spotify as your Discord custom status, line by line.
 
-I did **not** write the original plugin. All credit goes to [Tona Shiin](https://github.com/Shiin2ii).  
-This fork fixes silent failures, adds new settings, and improves sync accuracy.
+This is the [TrashCord](https://github.com/TrashCord/TrashCord) version by zfrancesck1, based on the fork by [Naxiwow](https://github.com/Naxiwow) of [Shiin2ii/discordLyricsSpotifyStatus](https://github.com/Shiin2ii/discordLyricsSpotifyStatus).
+
+I did **not** write the original plugin. All credit for it goes to [Tona Shiin](https://github.com/Shiin2ii).
 
 ---
 
-## What changed
+## What changed in the TrashCord version
+
+- **No polling** - the plugin reacts to Spotify and Discord events. When no music is playing, it has no repeating timers.
+- **Native status updates** - the status goes through Discord's own settings, with the REST API only as a fallback.
+- **Your status comes back** - your previous custom status, with its emoji and expiry, is restored when the music stops. If you change it while a song is playing, the new one is kept.
+- **Automatic expiry** - by default every lyric has an expiry, so Discord can remove it if it closes or crashes during a song. The time is configurable.
+- **Leftover cleanup** - a lyric left over from a previous session is removed when Discord connects or the plugin is turned on.
+- **Pause while invisible** - no updates while nobody can see your status. The lyrics resume from the right line. Can be turned off.
+- **Rotator Suite support** - uses its On-Close status when one is set, lets it continue when it is cycling, and restores your own status when it has no status to show.
+- **Custom emoji and separate prefixes** - for lyrics, song titles and instrumental parts.
+- **Less memory** - the lyrics of at most 25 songs are kept, and they are cleared when the plugin is turned off.
+
+---
+
+## Already in the earlier fork
 
 <details>
 <summary><b>Artist name normalization</b> - lrclib query fix</summary>
@@ -95,37 +110,17 @@ Original gated all network access on `VencordNative.csp.isDomainAllowed`. If the
 </details>
 
 <details>
-<summary><b>Sync offset setting</b> - compensates for status PATCH latency</summary>
+<summary><b>Sync offset setting</b> - compensates for status latency</summary>
 
 <br/>
 
-Discord status PATCH requests take 100–500ms to propagate. Lyrics were always visibly behind the music. New `syncOffsetMs` setting shifts playback position forward before starting the scheduler.
+A status update takes a moment to reach other people, so lyrics could look behind the music. `syncOffsetMs` moves the playback position forward before the scheduler starts.
 
 ```diff
 - scheduler.start(track.progressMs);
 
-+ // default 250ms - advance position to compensate for PATCH latency
-+ const offsetMs = settings.store.syncOffsetMs ?? 250;
-+ scheduler.start(track.progressMs + offsetMs);
++ scheduler.start(track.progressMs + settings.store.syncOffsetMs);
 ```
-
-</details>
-
-<details>
-<summary><b>New settings</b> - full list</summary>
-
-<br/>
-
-| Setting | Type | Default | Description |
-|---|---|---|---|
-| `lyricPrefix` | string | `♪` | Prefix before each lyric line |
-| `cleanInstrumentals` | boolean | `true` | Replace `[Instrumental]` / empty lines with prefix |
-| `clearOnStop` | boolean | `true` | Clear status when Spotify pauses |
-| `pollIntervalMs` | slider | `500` | Poll interval in ms (250–2000) |
-| `syncOffsetMs` | slider | `250` | Timing offset to compensate latency (0–1000) |
-| `trackSwitchBoost` | boolean | `true` | Poll at 180ms for 3s after track switch |
-| `forceRefreshOnTrackSwitch` | boolean | `true` | Bypass cache on track change |
-| `debugMode` | boolean | `false` | Verbose console logs |
 
 </details>
 
@@ -134,27 +129,49 @@ Discord status PATCH requests take 100–500ms to propagate. Lyrics were always 
 
 <br/>
 
-When no synced lyrics are found, the status shows a clean fallback with the configurable prefix.
+When no synced lyrics are found, the status shows the song title and artist with `titlePrefix`, or `lyricPrefix` when it is empty.
 
 ```diff
 - setCustomStatus(`${track.trackName} - ${track.artistName}`);
-+ const prefix = settings.store.lyricPrefix ? `${settings.store.lyricPrefix} ` : "";
-+ setCustomStatus(`${prefix}${track.trackName} · ${track.artistName}`);
++ setCustomStatus(`${prefix} ${track.trackName} · ${track.artistName}`);
 ```
 
 </details>
 
 ---
 
+## Settings
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `lyricPrefix` | string | `🎵` | Prefix before each lyric line. A custom emoji `<:name:id>` must be the whole value |
+| `fallbackTrackText` | boolean | `true` | Show the song title when there are no synced lyrics |
+| `titlePrefix` | string | `💿` | Prefix for the song title. Empty = use `lyricPrefix` |
+| `cleanInstrumentals` | boolean | `true` | Replace `[Instrumental]` / empty lines with the prefix |
+| `instrumentalPrefix` | string | empty | Prefix for instrumental parts. Empty = use `lyricPrefix` |
+| `clearOnStop` | boolean | `true` | Clear the status when Spotify pauses or the plugin stops |
+| `restoreStatusOnStop` | boolean | `true` | Put your previous status back instead of only clearing |
+| `clearAfterMs` | select | 30 seconds | When a lyric expires, counted from the end of the song (30 seconds to 24 hours, or never) |
+| `pauseWhenInvisible` | boolean | `true` | Pause the lyrics while you are invisible |
+| `checkRotatorSuite` | boolean | `true` | Coordinate with Rotator Suite. Does nothing without it |
+| `detectAnyStatusRotator` | boolean | `true` | If something else keeps changing your status, only remove the lyric |
+| `syncOffsetMs` | slider | `300` | Timing offset in ms (0–1100). Increase it if lyrics appear too late |
+| `forceRefreshOnTrackSwitch` | boolean | `true` | Bypass the lyrics cache on song change |
+| `debugMode` | boolean | `false` | Detailed console logs |
+
+---
+
 ## Installation
 
-Drop the `discordLyricsSpotifyStatus` folder into `src/userplugins/` in your Equicord source, then:
+The plugin is included in [TrashCord](https://github.com/TrashCord/TrashCord). To build it from source, follow the [Devbuild instructions](https://github.com/TrashCord/TrashCord#-installing-trashcord-devbuild).
+
+To update only this plugin in a source build, replace the `src/userplugins/discordLyricsSpotifyStatus` folder, then:
 
 ```bash
 pnpm build
 ```
 
-Restart Discord - enable **DiscordLyricsSpotifyStatus** in Equicord Settings → Plugins.
+Restart Discord and enable **DiscordLyricsSpotifyStatus** in the plugin settings.
 
 > First launch may prompt you to allow `lrclib.net` in CSP settings. Accept and restart Discord once.
 
@@ -163,8 +180,10 @@ Restart Discord - enable **DiscordLyricsSpotifyStatus** in Equicord Settings →
 ## Credits
 
 - [Tona Shiin](https://github.com/Shiin2ii) - original plugin author
+- [Naxiwow](https://github.com/Naxiwow) - earlier Equicord fork
+- zfrancesck1 - TrashCord version
 - [lrclib.net](https://lrclib.net) - open-source synced lyrics API
-- [Equicord](https://github.com/Equicord/Equicord) - the client mod
+- [TrashCord](https://github.com/TrashCord/TrashCord) - the client mod, based on [Equicord](https://github.com/Equicord/Equicord)
 
 ---
 

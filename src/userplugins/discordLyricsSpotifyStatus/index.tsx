@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { get } from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { getUserSettingLazy } from "@api/UserSettings";
 import { localStorage } from "@utils/localStorage";
@@ -182,6 +183,7 @@ const EMBEDDED_CUSTOM_EMOJI_RE = /<a?:\w+:\d{15,21}>/;
 const CUSTOM_EMOJI_ANYWHERE_RE = /<a?:(\w+):(\d{15,21})>/;
 const STATUS_MARKER = "\u200B";
 const ROTATOR_SUITE_CLOSE_LS_KEY = "rs_close_v1";
+const ROTATOR_SUITE_DATA_KEY = "RS_v1";
 
 interface CustomStatus {
     text: string;
@@ -295,6 +297,18 @@ function isExternalStatusRotatorActive(): boolean {
         }
     } catch {}
     return false;
+}
+
+async function hasRotatorSuiteStatuses() {
+    try {
+        const { statusRunMode, statusSelectedPresets } = (window as any).Vencord.Settings.plugins["Rotator Suite"];
+        if (statusRunMode === "none") return false;
+        const entries: { preset?: string; }[] = (await get(ROTATOR_SUITE_DATA_KEY))?.statusEntries ?? [];
+        const presets: string[] = statusRunMode === "presets" ? JSON.parse(statusSelectedPresets || "[]") : [];
+        return entries.some(e => !presets.length || (e.preset && presets.includes(e.preset)));
+    } catch {
+        return true;
+    }
 }
 
 function getRotatorSuiteCloseStatus(): { text: string; emojiName: string; emojiId: string; } | null {
@@ -592,6 +606,7 @@ async function setCustomStatus(text: string, emojiName: string | null = null, em
 }
 
 function clearCustomStatus() {
+    debugLogStatus("Clearing status", { ownStatusLive: isOwnStatusLive() });
     if (!isOwnStatusLive()) {
         if (lastText !== null) guardStatus(getLiveStatus());
         return;
@@ -659,6 +674,9 @@ function shouldRestoreStatus(): boolean {
 async function restoreOriginalStatus() {
     const myGeneration = statusGeneration;
     const snap = originalStatus;
+    const rotatorActive = isExternalStatusRotatorActive() && await hasRotatorSuiteStatuses();
+    if (myGeneration !== statusGeneration) return;
+    saveOriginalStatus(null);
     statusManaged = false;
     originalStatus = null;
 
@@ -670,7 +688,7 @@ async function restoreOriginalStatus() {
     }
 
     const closeStatus = getRotatorSuiteCloseStatus();
-    const skipSnap = getGenericRotatorSignal().active || isExternalStatusRotatorActive()
+    const skipSnap = getGenericRotatorSignal().active || rotatorActive
         || (snap !== null && snap.expiresAtMs !== "0" && Number(snap.expiresAtMs) <= Date.now());
     const target = closeStatus ? { ...closeStatus, expiresAtMs: "0" } : skipSnap ? null : snap;
 
@@ -898,13 +916,22 @@ function syncSchedulerDrift(track: SpotifyTrackState, now: number) {
 }
 
 function releaseStatus() {
-    saveOriginalStatus(null);
     if (shouldRestoreStatus()) {
         void restoreOriginalStatus();
     } else {
+        saveOriginalStatus(null);
         statusManaged = false;
         if (settings.store.clearOnStop) clearCustomStatus();
     }
+}
+
+function releaseLeftoverStatus() {
+    const saved = loadOriginalStatus();
+    const live = getLiveStatus();
+    if (isOwnStatusLive() || (saved && !live?.text && !live?.emojiName)) {
+        originalStatus = settledStatus ?? saved;
+        releaseStatus();
+    } else saveOriginalStatus(null);
 }
 
 function syncPlayback() {
@@ -915,6 +942,7 @@ function syncPlayback() {
     if (!track?.isPlaying || isPausedByInvisible()) {
         window.clearTimeout(endTimer);
         if (currentTrackId !== null) {
+            debugLogStatus("Playback stopped", { hasTrack: !!track, rotatorEnabled: isExternalStatusRotatorActive() });
             stopScheduler();
             currentTrackId = null;
             releaseStatus();
@@ -967,14 +995,7 @@ export default definePlugin({
             keepPresenceChange(local, wasSaved);
         },
         CONNECTION_OPEN() {
-            if (currentTrackId === null) {
-                const saved = loadOriginalStatus();
-                const live = getLiveStatus();
-                if (isOwnStatusLive() || (saved && !live?.text && !live?.emojiName)) {
-                    originalStatus = settledStatus ?? saved;
-                    releaseStatus();
-                } else saveOriginalStatus(null);
-            }
+            if (currentTrackId === null) releaseLeftoverStatus();
             lastSeenExternalStatusText = null;
             trackExternalStatusChanges();
             syncPlayback();
@@ -991,6 +1012,7 @@ export default definePlugin({
         trackExternalStatusChanges();
         lastPresence = undefined;
         unconfirmedPresence = undefined;
+        releaseLeftoverStatus();
         running = true;
         SpotifyStore.addChangeListener(syncPlayback);
         syncPlayback();
