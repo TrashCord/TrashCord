@@ -42,7 +42,7 @@ import { classes } from "@utils/misc";
 import { PluginTarget } from "@utils/pluginTargets";
 import { promptToRestart } from "@utils/promptToRestart";
 import { useAwaiter, useCleanupEffect, useIntersection } from "@utils/react";
-import { PluginTag, PluginTags } from "@utils/types";
+import { Plugin, PluginTag, PluginTags } from "@utils/types";
 import { Alerts, lodash, Parser, React, SearchableSelect, Select, showToast, TextInput, Tooltip, useCallback, useMemo, useRef, useState } from "@webpack/common";
 import { JSX } from "react";
 
@@ -176,7 +176,16 @@ function ExcludedPluginsList({ search }: { search: string; }) {
     );
 }
 
-export default function PluginSettings() {
+export function pluginMatchesSearch(plugin: Plugin, search: string) {
+    return (
+        plugin.name.toLowerCase().includes(search.replace(/\s+/g, "")) ||
+        plugin.name.match(/[A-Z]/g)?.join("").toLowerCase().includes(search) || // acronyms like BF for BetterFolders
+        plugin.description.toLowerCase().includes(search) ||
+        plugin.searchTerms?.some(t => t.toLowerCase().includes(search))
+    );
+}
+
+export default function PluginSettings({ query = "" }: { query?: string; }) {
     const settings = useSettings();
     const changeRef = useRef<ChangeList<string>>(null);
     const changes = changeRef.current ??= new ChangeList<string>();
@@ -231,10 +240,12 @@ export default function PluginSettings() {
     const hasUserPlugins = useMemo(() => !IS_STANDALONE && Object.values(PluginMeta).some(m => m.userPlugin), []);
     const hasTcFolder = Object.values(PluginMeta).some(m => m.folderName.startsWith("src/trashcordplugins/"));
 
-    const [searchValue, setSearchValue] = useState<{ value: string; tags: PluginTag[]; status: number; author: string; }>({ value: "", tags: [] as PluginTag[], status: SearchStatus.ALL, author: "" });
+    const [searchValue, setSearchValue] = useState<{ value: string; tags: PluginTag[]; status: number; author: string; }>({ value: query, tags: [] as PluginTag[], status: SearchStatus.ALL, author: "" });
 
     const search = searchValue.value.toLowerCase();
     const onSearch = (query: string) => setSearchValue(prev => ({ ...prev, value: query }));
+
+    React.useEffect(() => onSearch(query), [query]);
 
     const authorOptions = useMemo(() => {
         const authors = new Map<string, { category: string; github: string; }>();
@@ -340,12 +351,7 @@ export default function PluginSettings() {
         if (searchValue.author && !plugin.authors?.some(a => a?.name === searchValue.author)) return false;
         if (!search.length) return true;
 
-        return (
-            plugin.name.toLowerCase().includes(search.replace(/\s+/g, "")) ||
-            plugin.name.match(/[A-Z]/g)?.join("").toLowerCase().includes(search) || 
-            plugin.description.toLowerCase().includes(search) ||
-            plugin.searchTerms?.some(t => t.toLowerCase().includes(search))
-        );
+        return pluginMatchesSearch(plugin, search);
     }, [searchValue, search, hasTcFolder, settings.plugins]);
 
     const [newPluginsSet] = useAwaiter(() => DataStore.get("Vencord_existingPlugins").then((cachedPlugins: Record<string, number> | undefined) => {
