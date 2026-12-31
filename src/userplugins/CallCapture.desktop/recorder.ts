@@ -625,8 +625,9 @@ async function openInput(common: Common, p: Profile, rate: number, alive: () => 
         const video = videoTracks.length ? new MediaStream(videoTracks) : null;
 
         const silence = audioCtx.createConstantSource();
-        silence.offset.value = 0;
+        silence.offset.value = 0.000001;
         silence.connect(dest);
+        silence.connect(audioCtx.destination);
         silence.start();
 
         let micGain: GainNode | null = null;

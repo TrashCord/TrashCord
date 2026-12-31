@@ -41,6 +41,9 @@ interface Source {
 const MAX_VIDEO_BYTES = 536870912;
 const KEEP_US = 3000000;
 const KEY_US = 2000000;
+const GAP_US = 40000;
+const GAP_CHECK_US = 1000000;
+const MAX_FILL_US = 600000000;
 const GONE: Entry = { data: new Uint8Array(0), time: 0, dur: 0, key: false };
 
 const AVC_LEVELS: Array<[string, number, number, number]> = [
@@ -125,8 +128,8 @@ let vWidth = 0;
 let vHeight = 0;
 let channels = 2;
 let sampleRate = 48000;
-let aBase = 0;
 let aAnchor = 0;
+let aSkipped = 0;
 let vBase = 0;
 let vAnchor = 0;
 let newestVideo = 0;
@@ -171,7 +174,7 @@ function onAudioPacket(chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadat
     if (desc && !head) head = toBytes(desc);
 
     const dur = chunk.duration ?? 20000;
-    audio.push(chunk, aAnchor + (chunk.timestamp - aBase), dur, true);
+    audio.push(chunk, chunk.timestamp + aSkipped, dur, true);
 
     if (limitUs > 0) audio.trim(e => audio.total - e.dur > limitUs + (vReader ? KEEP_US : 0));
 }
@@ -182,12 +185,12 @@ function onVideoChunk(chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata
     const desc = meta?.decoderConfig?.description;
     if (desc && !vDesc) vDesc = toBytes(desc);
 
-    const time = vAnchor + (chunk.timestamp - vBase);
+    const time = chunk.timestamp - vBase;
     video.push(chunk, time, 0, chunk.type === "key");
     newestVideo = time;
 
     video.trim(e => video.bytes > MAX_VIDEO_BYTES || (limitUs > 0 && newestVideo - e.time > limitUs + KEEP_US));
-    if (limitUs === 0) audio.trim(e => e.time + e.dur < video.list[video.first].time);
+    if (limitUs === 0) audio.trim(e => aAnchor + e.time + e.dur < vAnchor + video.list[video.first].time);
 }
 
 function failRewind(my: number, cfg: ReplayConfig) {
@@ -260,6 +263,37 @@ async function createVideoEncoder(my: number, frame: VideoFrame, cfg: ReplayConf
 
 async function pumpAudio(my: number, rd: ReadableStreamDefaultReader<any>, cfg: ReplayConfig) {
     let enc: AudioEncoder | null = null;
+    let samples = new Float32Array(0);
+    let block = 0;
+    let filled = 0;
+    let base = 0;
+    let sent = 0;
+    let lagUs = Infinity;
+    let checkAt = GAP_CHECK_US;
+    let dropUs = 0;
+
+    const toUs = (frames: number) => frames * 1000000 / sampleRate;
+
+    const add = (out: AudioEncoder, frames: number, value?: AudioData) => {
+        for (let done = 0; done < frames;) {
+            const n = Math.min(frames - done, block - filled);
+            for (let c = 0; c < channels; c++) {
+                const part = samples.subarray(c * block + filled, c * block + filled + n);
+                if (value) value.copyTo(part, { planeIndex: c, frameOffset: done, frameCount: n, format: "f32-planar" });
+                else part.fill(0);
+            }
+
+            done += n;
+            filled += n;
+            sent += n;
+            if (filled < block) continue;
+
+            filled = 0;
+            const data = new AudioData({ format: "f32-planar", sampleRate, numberOfFrames: block, numberOfChannels: channels, timestamp: Math.round(toUs(sent - block)), data: samples });
+            out.encode(data);
+            data.close();
+        }
+    };
 
     try {
         for (; ;) {
@@ -270,16 +304,37 @@ async function pumpAudio(my: number, rd: ReadableStreamDefaultReader<any>, cfg: 
                 if (my !== token) return;
 
                 if (!enc) {
-                    aBase = value.timestamp;
-                    aAnchor = nowUs();
+                    base = value.timestamp;
+                    aAnchor = Infinity;
+                    aSkipped = 0;
                     sampleRate = value.sampleRate;
                     channels = value.numberOfChannels;
+                    block = sampleRate / 10;
+                    samples = new Float32Array(block * channels);
                     enc = createAudioEncoder(my, sampleRate, channels, cfg);
                     if (!enc) break;
                     aEncoder = enc;
                 }
 
-                enc.encode(value);
+                const at = value.timestamp - base;
+                aAnchor = Math.min(aAnchor, nowUs() - at);
+                lagUs = Math.min(lagUs, at - aSkipped - toUs(sent));
+
+                if (at >= checkAt) {
+                    const lag = lagUs;
+                    checkAt = at + GAP_CHECK_US;
+                    lagUs = Infinity;
+                    dropUs = lag < -GAP_US ? -lag : 0;
+
+                    if (lag > GAP_US) {
+                        const fill = Math.min(lag, limitUs > 0 ? limitUs + KEEP_US : MAX_FILL_US);
+                        aSkipped += lag - fill;
+                        add(enc, Math.round(fill * sampleRate / 1000000));
+                    }
+                }
+
+                if (dropUs > 0) dropUs -= toUs(value.numberOfFrames);
+                else add(enc, value.numberOfFrames, value);
             } finally {
                 value.close();
             }
@@ -304,8 +359,9 @@ async function pumpVideo(my: number, rd: ReadableStreamDefaultReader<any>, cfg: 
                 if (!started) {
                     started = true;
                     vBase = value.timestamp;
-                    vAnchor = nowUs();
+                    vAnchor = Infinity;
                 }
+                vAnchor = Math.min(vAnchor, nowUs() - (value.timestamp - vBase));
 
                 const fresh = !vEncoder;
                 if (!vEncoder) {
@@ -414,10 +470,10 @@ export function stopRewind() {
 function buildVideoClip(): ClipResult | null {
     if (!vEncoder || !vWidth || (vCodec === "avc" && !vDesc)) return null;
 
-    const vs = video.entries();
+    const vs = video.entries().map(e => ({ ...e, time: e.time + vAnchor }));
     if (!vs.length) return null;
 
-    const as = audio.entries();
+    const as = audio.entries().map(e => ({ ...e, time: e.time + aAnchor }));
     const last = as[as.length - 1];
     const end = Math.max(vs[vs.length - 1].time, last ? last.time + last.dur : 0);
     const wanted = limitUs > 0 ? end - limitUs : -Infinity;
@@ -449,6 +505,7 @@ function buildVideoClip(): ClipResult | null {
 }
 
 export async function buildClip(format: "ogg" | "wav"): Promise<ClipResult | null> {
+    await Promise.race([aEncoder?.flush().catch(() => { }), new Promise(resolve => setTimeout(resolve, 5000))]);
     if (audio.count === 0) return null;
 
     const withVideo = buildVideoClip();
