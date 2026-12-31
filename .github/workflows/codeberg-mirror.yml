@@ -1,26 +1,33 @@
 name: Sync to Codeberg
+
 concurrency:
-    group: ${{ github.ref }}
-    cancel-in-progress: true
+  group: codeberg-sync
+  cancel-in-progress: true
+
 on:
-    push:
-    workflow_dispatch:
-    schedule:
-        - cron: "0 */6 * * *"
+  push:
+  delete:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * *"
+
 permissions:
-    contents: read
+  contents: read
 
 jobs:
-    codeberg:
-        if: github.repository == 'Equicord/Equicord'
-        runs-on: ubuntu-latest
-        steps:
-            - name: Checkout repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  fetch-depth: 0
-            - name: Mirror repository to Codeberg
-              uses: pixta-dev/repository-mirroring-action@674e65a7d483ca28dafaacba0d07351bdcc8bd75 # v1.1.1
-              with:
-                  target_repo_url: "git@codeberg.org:thororen/Equicord.git"
-                  ssh_private_key: ${{ secrets.CODEBERG }}
+  codeberg:
+    if: github.repository == 'TrashCord/TrashCordInstaller'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Mirror repository to Codeberg
+        env:
+          TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+        run: |
+          git push --force --prune \
+            "https://zFry1:${TOKEN}@codeberg.org/TrashCord/TrashCordInstaller.git" \
+            "refs/remotes/origin/*:refs/heads/*" \
+            "refs/tags/*:refs/tags/*"
