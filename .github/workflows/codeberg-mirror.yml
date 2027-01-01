@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   codeberg:
-    if: github.repository == 'TrashCord/TrashCordInstaller'
+    if: github.repository == 'TrashCord/TrashCord'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,6 +28,6 @@ jobs:
           TOKEN: ${{ secrets.CODEBERG_TOKEN }}
         run: |
           git push --force --prune \
-            "https://zFry1:${TOKEN}@codeberg.org/TrashCord/TrashCordInstaller.git" \
+            "https://zFry1:${TOKEN}@codeberg.org/TrashCord/TrashCord.git" \
             "refs/remotes/origin/*:refs/heads/*" \
             "refs/tags/*:refs/tags/*"
