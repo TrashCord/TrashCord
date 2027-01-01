@@ -6,7 +6,7 @@
 
 import { RendererSettings } from "@main/settings";
 import { app, BrowserWindow, desktopCapturer, globalShortcut, type IpcMainInvokeEvent, net, powerSaveBlocker } from "electron";
-import { writeFileSync } from "fs";
+import { rmSync, writeFileSync } from "fs";
 import { createConnection, createServer, type Server, type Socket } from "net";
 import { join } from "path";
 import { platform } from "os";
@@ -61,6 +61,10 @@ function resetState() {
     activeMode = null;
     creating = false;
     stopBlocker();
+}
+
+function cleanupTemp() {
+    try { rmSync(TEMP_HTML_PATH, { force: true }); } catch { }
 }
 
 const AssetsURL = "https://cdn.jsdelivr.net/gh/Discord-Velocity/PluginAssets@main/StreamCrasher";
@@ -249,8 +253,8 @@ export async function updateCrashMode(_e: IpcMainInvokeEvent) {
 
 export function stopCrashSource(_e: IpcMainInvokeEvent) {
     stopBlocker();
-    if (!isWindowAlive()) return;
-    crashedWindow!.destroy();
+    if (isWindowAlive()) crashedWindow!.destroy();
+    cleanupTemp();
 }
 
 const PORT = 47654;
@@ -386,4 +390,4 @@ export function cancelKeybindWait(_e: IpcMainInvokeEvent): void {
     notify();
 }
 
-app.on("will-quit", () => unregisterGlobalKeybind());
+app.on("will-quit", () => { unregisterGlobalKeybind(); cleanupTemp(); });

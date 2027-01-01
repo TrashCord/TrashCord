@@ -110,15 +110,23 @@ export const settings = definePluginSettings({
 let suppressStateChange = false;
 let isEnabledCache = false;
 
+// One reused AudioContext (not one per toggle) avoids the browser's concurrent-context cap.
+let toneCtx: AudioContext | null = null;
+
+function closeToneCtx() {
+    if (toneCtx) { try { toneCtx.close(); } catch {} toneCtx = null; }
+}
+
 function playToggleSound(enabled: boolean) {
     if (!settings.store.soundEnabled || suppressStateChange) return;
     try {
-        const ctx = new AudioContext({ sinkId: "communications" } as any);
+        if (!toneCtx) toneCtx = new AudioContext({ sinkId: "communications" } as any);
+        const ctx = toneCtx;
         const play = () => {
             const t = ctx.currentTime;
+            const gain = ctx.createGain();
+            gain.connect(ctx.destination);
             if (enabled) {
-                const gain = ctx.createGain();
-                gain.connect(ctx.destination);
                 const o1 = ctx.createOscillator();
                 const o2 = ctx.createOscillator();
                 o1.type = "sine"; o1.frequency.value = 523;
@@ -134,23 +142,22 @@ function playToggleSound(enabled: boolean) {
                 gain.gain.exponentialRampToValueAtTime(0.001, t + 0.21);
                 o1.start(t); o1.stop(t + 0.075);
                 o2.start(t + 0.09); o2.stop(t + 0.21);
-                o2.onended = () => ctx.close();
+                o2.onended = () => gain.disconnect();
             } else {
                 const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.connect(gain); gain.connect(ctx.destination);
+                osc.connect(gain);
                 osc.type = "triangle";
                 osc.frequency.setValueAtTime(500, t);
                 osc.frequency.exponentialRampToValueAtTime(220, t + 0.15);
                 gain.gain.setValueAtTime(0.055, t);
                 gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
                 osc.start(t); osc.stop(t + 0.18);
-                osc.onended = () => ctx.close();
+                osc.onended = () => gain.disconnect();
             }
         };
-        if (ctx.state === "suspended") ctx.resume().then(play).catch(() => ctx.close());
+        if (ctx.state === "suspended") ctx.resume().then(play).catch(closeToneCtx);
         else play();
-    } catch {}
+    } catch { closeToneCtx(); }
 }
 
 let lastSourceId: string | null = null;
@@ -323,9 +330,9 @@ function CrasherContextMenu({ closePopout }: { closePopout: () => void; }) {
         <Menu.Menu navId="stream-crasher-context" onClose={closePopout}>
             <Menu.MenuCheckboxItem
                 id="ctx-toggle"
-                label={isEnabled ? "Disable StreamCrasher" : "Enable StreamCrasher"}
+                label={shortLabel(isEnabled)}
                 checked={isEnabled}
-                action={() => settings.store.isEnabled = !settings.store.isEnabled}
+                action={toggleEnabled}
             />
 
             <Menu.MenuSeparator />
@@ -385,9 +392,9 @@ const StreamCrasherPatch: NavContextMenuPatchCallback = children => {
     children.splice(3, 0,
         <Menu.MenuCheckboxItem
             id="stream-crasher-toggle"
-            label={isEnabled ? "Disable StreamCrasher" : "Enable StreamCrasher"}
+            label={shortLabel(isEnabled)}
             checked={isEnabled}
-            action={() => settings.store.isEnabled = !settings.store.isEnabled}
+            action={toggleEnabled}
         />,
         buildCrashModeSubmenu("scm", crashMode),
         <Menu.MenuItem
@@ -404,79 +411,86 @@ const StreamCrasherPatch: NavContextMenuPatchCallback = children => {
     );
 };
 
-function CrashButton() {
-    const buttonRef = useRef(null);
-    const { isEnabled } = settings.use(["isEnabled"]);
+const toggleEnabled = () => settings.store.isEnabled = !settings.store.isEnabled;
+const shortLabel = (on: boolean) => on ? "Disable StreamCrasher" : "Enable StreamCrasher";
+const tip = (on: boolean) => `${shortLabel(on)} (right-click for options)`;
+
+function useIsStreaming() {
     const userId = useMemo(() => UserStore.getCurrentUser()?.id, []);
-    const isStreaming = useStateFromStores(
+    return useStateFromStores(
         [ApplicationStreamingStore],
         () => !isSpamActive() && ApplicationStreamingStore.getActiveStreamForUser(userId) != null
     );
+}
 
-    if (!isStreaming) return null;
-
+// Shared Popout wrapper, no fade animation.
+function CrasherPopout({ position, align, targetRef, children }: {
+    position: "top" | "bottom";
+    align: "left" | "center";
+    targetRef: any;
+    children: (openPopout: (e: any) => void) => any;
+}) {
     return (
         <Popout
-            position="top"
-            align="left"
-            animation={Popout.Animation.FADE}
+            position={position}
+            align={align}
+            animation={Popout.Animation.NONE}
             spacing={4}
-            targetElementRef={buttonRef}
+            targetElementRef={targetRef}
             renderPopout={({ closePopout }) => <CrasherContextMenu closePopout={closePopout} />}
         >
-            {({ onClick: openPopout }) => (
+            {({ onClick: openPopout }) => children(openPopout)}
+        </Popout>
+    );
+}
+
+function CrashButton() {
+    const buttonRef = useRef(null);
+    const { isEnabled } = settings.use(["isEnabled"]);
+    if (!useIsStreaming()) return null;
+
+    return (
+        <CrasherPopout position="top" align="left" targetRef={buttonRef}>
+            {openPopout => (
                 <div ref={buttonRef}>
                     <Button
                         aria-checked={isEnabled}
-                        aria-label={isEnabled ? "Disable StreamCrasher" : "Enable StreamCrasher"}
+                        aria-label={shortLabel(isEnabled)}
                         icon={() => <CrashIcon isEnabled={isEnabled} />}
-                        onClick={() => settings.store.isEnabled = !settings.store.isEnabled}
+                        onClick={toggleEnabled}
                         onContextMenu={openPopout}
                         plated={false}
                         redGlow={isEnabled}
                         role="switch"
-                        tooltipText={isEnabled ? "Disable StreamCrasher (right-click for options)" : "Enable StreamCrasher (right-click for options)"}
+                        tooltipText={tip(isEnabled)}
                     />
                 </div>
             )}
-        </Popout>
+        </CrasherPopout>
     );
 }
 
 function CrashButtonAccount() {
     const buttonRef = useRef(null);
     const { isEnabled } = settings.use(["isEnabled"]);
-    const userId = useMemo(() => UserStore.getCurrentUser()?.id, []);
-    const isStreaming = useStateFromStores(
-        [ApplicationStreamingStore],
-        () => !isSpamActive() && ApplicationStreamingStore.getActiveStreamForUser(userId) != null
-    );
-
-    if (!isStreaming) return null;
+    if (!useIsStreaming()) return null;
 
     return (
-        <Popout
-            position="top"
-            align="left"
-            animation={Popout.Animation.FADE}
-            spacing={4}
-            targetElementRef={buttonRef}
-            renderPopout={({ closePopout }) => <CrasherContextMenu closePopout={closePopout} />}
-        >
-            {({ onClick: openPopout }) => (
+        <CrasherPopout position="top" align="left" targetRef={buttonRef}>
+            {openPopout => (
                 <div ref={buttonRef} className="vc-sc-wrap">
                     <UserAreaButton
-                        tooltipText={isEnabled ? "Disable StreamCrasher (right-click for options)" : "Enable StreamCrasher (right-click for options)"}
+                        tooltipText={tip(isEnabled)}
                         icon={<CrashIcon isEnabled={isEnabled} />}
                         role="switch"
                         aria-checked={isEnabled}
-                        onClick={() => settings.store.isEnabled = !settings.store.isEnabled}
+                        onClick={toggleEnabled}
                         onContextMenu={openPopout}
                         className={`vc-streamcrasher-btn${isEnabled ? " danger" : ""}`}
                     />
                 </div>
             )}
-        </Popout>
+        </CrasherPopout>
     );
 }
 
@@ -496,25 +510,13 @@ const StaticCrashIcon = () => <CrashIcon isEnabled={false} />;
 function CrashButtonHeader() {
     const buttonRef = useRef(null);
     const { isEnabled, buttonLocation } = settings.use(["isEnabled", "buttonLocation"]);
-    const userId = useMemo(() => UserStore.getCurrentUser()?.id, []);
-    const isStreaming = useStateFromStores(
-        [ApplicationStreamingStore],
-        () => !isSpamActive() && ApplicationStreamingStore.getActiveStreamForUser(userId) != null
-    );
+    const isStreaming = useIsStreaming();
 
-    if (buttonLocation !== "header") return null;
-    if (!isStreaming) return null;
+    if (buttonLocation !== "header" || !isStreaming) return null;
 
     return (
-        <Popout
-            position="bottom"
-            align="center"
-            animation={Popout.Animation.FADE}
-            spacing={4}
-            targetElementRef={buttonRef}
-            renderPopout={({ closePopout }) => <CrasherContextMenu closePopout={closePopout} />}
-        >
-            {({ onClick: openPopout }) => (
+        <CrasherPopout position="bottom" align="center" targetRef={buttonRef}>
+            {openPopout => (
                 <div
                     ref={buttonRef}
                     onContextMenu={openPopout}
@@ -522,27 +524,29 @@ function CrashButtonHeader() {
                 >
                     <HeaderBarButton
                         icon={HeaderCrashIcon}
-                        tooltip={isEnabled ? "Disable StreamCrasher (right-click for options)" : "Enable StreamCrasher (right-click for options)"}
-                        onClick={() => settings.store.isEnabled = !settings.store.isEnabled}
+                        tooltip={tip(isEnabled)}
+                        onClick={toggleEnabled}
                     />
                 </div>
             )}
-        </Popout>
+        </CrasherPopout>
     );
 }
 
 const CrashButtonHeaderWrapped = ErrorBoundary.wrap(CrashButtonHeader, { noop: true });
 
 let keybindLoopActive = false;
+let keybindLoopGen = 0;
 let buttonTimer: ReturnType<typeof setTimeout> | null = null;
 
 let isStreamingNow = false;
 
 async function keybindLoop() {
+    const gen = ++keybindLoopGen;
     keybindLoopActive = true;
-    while (keybindLoopActive) {
+    while (keybindLoopActive && gen === keybindLoopGen) {
         await Native.waitForKeybind();
-        if (keybindLoopActive && isStreamingNow && settings.store.keybindEnabled)
+        if (gen === keybindLoopGen && keybindLoopActive && isStreamingNow && settings.store.keybindEnabled)
             settings.store.isEnabled = !settings.store.isEnabled;
     }
 }
@@ -550,6 +554,7 @@ async function keybindLoop() {
 function stopKeybindLoop() {
     if (!keybindLoopActive) return;
     keybindLoopActive = false;
+    keybindLoopGen++; // invalidate any loop still waiting so it can't resume
     void Native.cancelKeybindWait();
 }
 
@@ -619,6 +624,7 @@ const StreamCrasherPlugin = definePlugin({
         if (buttonTimer !== null) { clearTimeout(buttonTimer); buttonTimer = null; }
         void unbindKeybind(IDS.stream, relay);
         stopKeybindLoop();
+        closeToneCtx();
         Vencord.Api.UserArea.removeUserAreaButton("stream-crasher-account-button");
     },
 

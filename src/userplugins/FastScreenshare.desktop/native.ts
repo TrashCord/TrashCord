@@ -55,21 +55,17 @@ function connect(ch: Channel) {
         const s = createConnection(PORTS[ch.slot], HOST);
         let linked = false;
         s.on("connect", () => {
-            if (ch.dead) {
-                s.destroy();
-                resolve(false);
-                return;
-            }
-            linked = true;
-            ch.peer = s;
-            resolve(true);
+            linked = !ch.dead;
+            if (linked) ch.peer = s;
+            else s.destroy();
+            resolve(linked);
         });
         s.on("data", data => {
             if (data.toString().split("\n").includes(ch.accelerator)) fire(ch);
         });
         s.on("error", () => {
             s.destroy();
-            if (!linked) resolve(false);
+            resolve(linked);
         });
         s.on("close", () => {
             if (ch.peer !== s) return;
@@ -138,10 +134,6 @@ export async function register(event: IpcMainInvokeEvent, slot: string, accelera
     const superseded = ch.dead;
     if (!ok && !superseded) drop(slot);
     return ok || superseded;
-}
-
-export function unregisterAll(_: IpcMainInvokeEvent) {
-    dropAll();
 }
 
 app.on("will-quit", dropAll);

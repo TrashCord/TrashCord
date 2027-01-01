@@ -13,7 +13,7 @@ import { openPluginModal } from "@components/settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import { findByPropsLazy, findStoreLazy } from "@webpack";
 import { FluxDispatcher, Menu, Popout, Select, SelectedChannelStore, showToast, useEffect, UserStore, useRef, useState, useStateFromStores, VoiceStateStore } from "@webpack/common";
-import { bindKeybind, IDS, recordAccelerator, unbindKeybind } from "./keybind";
+import { bindKeybind, cancelRecording, IDS, recordAccelerator, unbindKeybind } from "./keybind";
 
 const Native = VencordNative.pluginHelpers.CamCrasher as PluginNative<typeof import("./native")>;
 const MediaEngineStore = findStoreLazy("MediaEngineStore");
@@ -21,10 +21,8 @@ const MediaEngineActions = findByPropsLazy("setVideoDevice");
 
 const BUTTON_ID = "cam-crasher-account-button";
 
-const toast = showToast;
-
 function notify(message: string, type: string) {
-    if (settings.store.toasts) toast(message, type);
+    if (settings.store.toasts) showToast(message, type);
 }
 
 let hidden = false;
@@ -36,7 +34,8 @@ let lastChannel: string | null = null;
 let keybindActive = false;
 let watching = false;
 
-const heldBroadcast = new Map<any, any>();
+// Weak, so connections Discord has closed can be freed while the camera stays hidden.
+const heldBroadcast = new WeakMap<any, any>();
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -45,29 +44,28 @@ function emit() {
 }
 
 function useCamState() {
-    const [, setTick] = useState(0);
+    const { isEnabled } = settings.use(["isEnabled"]);
+    const [switched, setSwitched] = useState(previousDevice !== null);
     useEffect(() => {
-        const fn = () => setTick(n => n + 1);
+        const fn = () => setSwitched(previousDevice !== null);
+        fn();
         listeners.add(fn);
         return () => void listeners.delete(fn);
     }, []);
-    return { switched: previousDevice !== null };
+    return { isEnabled, switched, active: isEnabled || switched };
 }
+
+const useCameraState = () => useStateFromStores([MediaEngineStore, SelectedChannelStore, VoiceStateStore], cameraState);
 
 function inCall() {
     return !!SelectedChannelStore.getVoiceChannelId();
 }
 
-function videoOn() {
-    return !!MediaEngineStore.isVideoEnabled?.();
-}
-
 function cameraState(): "on" | "fake" | "off" {
     if (!inCall()) return "off";
     const me = UserStore.getCurrentUser()?.id;
-    const selfVideo = !!(me && VoiceStateStore.getVoiceStateForUser?.(me)?.selfVideo);
-    if (!selfVideo) return "off";
-    return videoOn() ? "on" : "fake";
+    if (!me || !VoiceStateStore.getVoiceStateForUser?.(me)?.selfVideo) return "off";
+    return MediaEngineStore.isVideoEnabled?.() ? "on" : "fake";
 }
 
 function listDevices(): any[] {
@@ -101,17 +99,13 @@ async function recordKeybind() {
     }
 }
 
-function keybindWanted() {
-    return settings.store.keybindEnabled && cameraState() === "on";
-}
-
 function syncKeybind() {
     if (!watching) return;
-    const want = keybindWanted();
+    const want = settings.store.keybindEnabled && cameraState() === "on";
     if (want === keybindActive) return;
     keybindActive = want;
     if (want) void registerKeybind(settings.store.keybind);
-    else void unbindKeybind(IDS.cam, relay);
+    else void suspendKeybind();
 }
 
 function onStoreChange() {
@@ -130,6 +124,7 @@ function startWatch() {
     MediaEngineStore.addChangeListener(onStoreChange);
     FluxDispatcher.subscribe("VOICE_STATE_UPDATES", onVoiceState);
     FluxDispatcher.subscribe("VOICE_CHANNEL_SELECT", onStoreChange);
+    FluxDispatcher.subscribe("RTC_CONNECTION_STATE", onStoreChange);
 }
 
 function stopWatch() {
@@ -138,16 +133,29 @@ function stopWatch() {
     MediaEngineStore.removeChangeListener(onStoreChange);
     FluxDispatcher.unsubscribe("VOICE_STATE_UPDATES", onVoiceState);
     FluxDispatcher.unsubscribe("VOICE_CHANNEL_SELECT", onStoreChange);
+    FluxDispatcher.unsubscribe("RTC_CONNECTION_STATE", onStoreChange);
+}
+
+// One context shared by overlapping sounds, closed as soon as the last one ends.
+let toneCtx: AudioContext | null = null;
+let sounds = 0;
+
+function closeTone() {
+    toneCtx?.close().catch(() => { });
+    toneCtx = null;
+    sounds = 0;
 }
 
 function playToggleSound(on: boolean) {
     if (!settings.store.soundEnabled || suppress || !inCall()) return;
     try {
-        const ctx = new AudioContext({ sinkId: "communications" } as any);
-        const play = () => {
+        const ctx = toneCtx ??= new AudioContext({ sinkId: "communications" } as any);
+        sounds++;
+        ctx.resume().then(() => {
             const t = ctx.currentTime;
             const gain = ctx.createGain();
             gain.connect(ctx.destination);
+            const done = () => { if (toneCtx === ctx && !--sounds) closeTone(); };
 
             if (on) {
                 const len = Math.floor(ctx.sampleRate * 0.028);
@@ -161,15 +169,13 @@ function playToggleSound(on: boolean) {
                 filter.connect(gain);
                 gain.gain.value = 0.06;
 
-                const first = ctx.createBufferSource();
-                const second = ctx.createBufferSource();
-                first.buffer = buf;
-                second.buffer = buf;
-                first.connect(filter);
-                second.connect(filter);
-                first.start(t);
-                second.start(t + 0.085);
-                second.onended = () => ctx.close();
+                for (const delay of [0, 0.085]) {
+                    const click = ctx.createBufferSource();
+                    click.buffer = buf;
+                    click.connect(filter);
+                    click.start(t + delay);
+                    if (delay) click.onended = done;
+                }
             } else {
                 const osc = ctx.createOscillator();
                 osc.type = "sine";
@@ -180,11 +186,9 @@ function playToggleSound(on: boolean) {
                 osc.connect(gain);
                 osc.start(t);
                 osc.stop(t + 0.20);
-                osc.onended = () => ctx.close();
+                osc.onended = done;
             }
-        };
-        if (ctx.state === "suspended") ctx.resume().then(play).catch(() => ctx.close());
-        else play();
+        }).catch(() => { if (toneCtx === ctx) closeTone(); });
     } catch { }
 }
 
@@ -201,10 +205,10 @@ function hideSupported() {
     return videoConnections().some(c => typeof c.setVideoBroadcast === "function");
 }
 
-function holdBroadcast(on: boolean) {
+function holdBroadcast(on: boolean, onlyNew = false) {
     let acted = false;
     for (const c of videoConnections()) {
-        if (typeof c.setVideoBroadcast !== "function") continue;
+        if (typeof c.setVideoBroadcast !== "function" || onlyNew && heldBroadcast.has(c)) continue;
         try {
             if (on) {
                 if (!heldBroadcast.has(c)) {
@@ -225,7 +229,6 @@ function holdBroadcast(on: boolean) {
             }
         } catch { }
     }
-    if (!on) heldBroadcast.clear();
     return acted;
 }
 
@@ -243,8 +246,8 @@ function switchCamera() {
     }
     previousDevice = current ?? "";
     lastSwitchAt = Date.now();
-    playToggleSound(true);
     MediaEngineActions.setVideoDevice(target.id);
+    playToggleSound(true);
     emit();
 }
 
@@ -252,9 +255,9 @@ function restoreCamera(silent = false) {
     const id = previousDevice;
     previousDevice = null;
     if (id) {
-        if (!silent) playToggleSound(false);
         lastSwitchAt = Date.now();
         MediaEngineActions.setVideoDevice(id);
+        if (!silent) playToggleSound(false);
     }
     emit();
 }
@@ -265,8 +268,14 @@ function syncButton() {
     const want = settings.store.buttonLocation === "account";
     if (want === buttonAdded) return;
     buttonAdded = want;
-    if (want) Vencord.Api.UserArea.addUserAreaButton(BUTTON_ID, () => <CamButtonWrapped />);
+    if (want) Vencord.Api.UserArea.addUserAreaButton(BUTTON_ID, () => <CamButton />);
     else Vencord.Api.UserArea.removeUserAreaButton(BUTTON_ID);
+}
+
+function showQuietly() {
+    suppress = true;
+    settings.store.isEnabled = false;
+    suppress = false;
 }
 
 function applyHidden(val: boolean) {
@@ -275,9 +284,7 @@ function applyHidden(val: boolean) {
 
     if (val && !acted) {
         hidden = false;
-        suppress = true;
-        settings.store.isEnabled = false;
-        suppress = false;
+        showQuietly();
         notify("Hide Camera is not supported on this Discord build, use the backup camera", "failure");
         emit();
         return;
@@ -288,15 +295,11 @@ function applyHidden(val: boolean) {
     emit();
 }
 
-function setHidden(on: boolean) {
-    settings.store.isEnabled = on;
-}
-
 function panic() {
     if (hidden || previousDevice !== null) {
         const on = cameraState() === "on";
         if (!on) suppress = true;
-        if (hidden) setHidden(false);
+        if (hidden) settings.store.isEnabled = false;
         if (previousDevice !== null) restoreCamera(!on);
         suppress = false;
         return;
@@ -306,18 +309,20 @@ function panic() {
         return;
     }
     if (settings.store.panicAction === "switch") switchCamera();
-    else setHidden(true);
+    else settings.store.isEnabled = true;
 }
 
 function syncCamera() {
     if (previousDevice !== null && cameraState() !== "on" && Date.now() - lastSwitchAt >= 2000) restoreCamera(true);
-    if (!hidden || !settings.store.autoDisableOnCamera) return;
-    if (cameraState() === "on" && (SelectedChannelStore.getVoiceChannelId() ?? null) === lastChannel) return;
-    if (Date.now() - lastSwitchAt < 2000) return;
+    if (!hidden) return;
+    const moved = cameraState() !== "on" || (SelectedChannelStore.getVoiceChannelId() ?? null) !== lastChannel;
+    if (moved && settings.store.autoDisableOnCamera && Date.now() - lastSwitchAt >= 2000) showQuietly();
+    else holdBroadcast(true, true); // a reconnect creates a new connection: keep it hidden too
+}
 
-    suppress = true;
-    settings.store.isEnabled = false;
-    suppress = false;
+function setBackup(name: string) {
+    settings.store.safeCameraName = name;
+    settings.store.manualCamera = "";
 }
 
 const ui = {
@@ -330,14 +335,11 @@ const ui = {
 };
 
 function StatusPanel() {
-    const { isEnabled } = settings.use(["isEnabled"]);
-    const { switched } = useCamState();
-    const state = useStateFromStores([MediaEngineStore, SelectedChannelStore, VoiceStateStore], () => cameraState());
-
-    const active = isEnabled || switched;
+    const { isEnabled, switched, active } = useCamState();
+    const state = useCameraState();
     const usable = active || state === "on";
     const title = isEnabled ? "Camera hidden" : switched ? "Backup camera active" : state === "on" ? "Camera visible" : state === "fake" ? "Fake camera active" : "Camera off";
-    const hint = active || state === "on"
+    const hint = usable
         ? hideSupported() ? "Hide Camera is ready" : "Hide Camera is not supported here, use the backup camera"
         : state === "fake" ? "Fake Camera is on, your real camera is off" : "Join a call and turn on your camera to use CamCrasher";
 
@@ -365,10 +367,7 @@ function BackupCameraPicker() {
                 options={options}
                 placeholder="Select a detected camera"
                 isSelected={(v: string) => v === safeCameraName}
-                select={(v: string) => {
-                    settings.store.safeCameraName = v;
-                    settings.store.manualCamera = "";
-                }}
+                select={setBackup}
                 serialize={(v: string) => v}
             />
             <div style={ui.sub}>The camera Discord swaps to for "Switch to Backup Camera", e.g. OBS Virtual Camera showing a clean scene.</div>
@@ -474,20 +473,19 @@ const SettingsIcon = () => (
 
 function buildItems(prefix: string) {
     const { isEnabled, panicAction } = settings.store;
-    const keybind = settings.store.keybind || "F7";
     const switched = previousDevice !== null;
     const backup = backupName().toLowerCase();
     const devices = listDevices();
+    const id = (name: string) => ({ key: `${prefix}-${name}`, id: `${prefix}-${name}` });
 
     return [
         <Menu.MenuCheckboxItem
-            key={`${prefix}-toggle`}
-            id={`${prefix}-toggle`}
+            {...id("toggle")}
             label={isEnabled ? "Show Camera" : switched ? "Back to Main Camera" : panicAction === "switch" ? "Switch to Backup Camera" : "Hide Camera"}
             checked={isEnabled || switched}
             action={panic}
         />,
-        <Menu.MenuItem key={`${prefix}-action`} id={`${prefix}-action`} label="Panic Action">
+        <Menu.MenuItem {...id("action")} label="Panic Action">
             <Menu.MenuCheckboxItem
                 id={`${prefix}-action-hide`}
                 label="Hide Camera"
@@ -501,7 +499,7 @@ function buildItems(prefix: string) {
                 action={() => { settings.store.panicAction = "switch"; }}
             />
         </Menu.MenuItem>,
-        <Menu.MenuItem key={`${prefix}-backup`} id={`${prefix}-backup`} label="Backup Camera">
+        <Menu.MenuItem {...id("backup")} label="Backup Camera">
             {devices.length === 0
                 ? <Menu.MenuItem id={`${prefix}-backup-none`} label="No cameras found" disabled />
                 : devices.map(d => (
@@ -510,22 +508,17 @@ function buildItems(prefix: string) {
                         id={`${prefix}-backup-${d.id}`}
                         label={d.name}
                         checked={!!backup && d.name?.toLowerCase().includes(backup)}
-                        action={() => {
-                            settings.store.safeCameraName = d.name;
-                            settings.store.manualCamera = "";
-                        }}
+                        action={() => setBackup(d.name)}
                     />
                 ))}
         </Menu.MenuItem>,
         <Menu.MenuItem
-            key={`${prefix}-keybind`}
-            id={`${prefix}-keybind`}
-            label={`Set Keybind (${keybind})`}
+            {...id("keybind")}
+            label={`Set Keybind (${settings.store.keybind || "F7"})`}
             action={recordKeybind}
         />,
         <Menu.MenuItem
-            key={`${prefix}-settings`}
-            id={`${prefix}-settings`}
+            {...id("settings")}
             label="CamCrasher Settings"
             icon={SettingsIcon}
             action={() => openPluginModal(CamCrasherPlugin)}
@@ -550,97 +543,48 @@ function PopoutMenu({ closePopout }: { closePopout: () => void; }) {
     );
 }
 
-function CamButtonAccount() {
-    const buttonRef = useRef(null);
-    const { isEnabled } = settings.use(["isEnabled"]);
-    const { switched } = useCamState();
-    const camOn = useStateFromStores([MediaEngineStore, SelectedChannelStore, VoiceStateStore], () => cameraState() === "on");
-
-    if (!camOn && !isEnabled && !switched) return null;
-
-    const active = isEnabled || switched;
-    const tooltip = active ? "Show Camera (right-click for options)" : "Hide Camera (right-click for options)";
-
-    return (
-        <Popout
-            position="top"
-            align="left"
-            animation={Popout.Animation.FADE}
-            spacing={4}
-            targetElementRef={buttonRef}
-            renderPopout={({ closePopout }) => <PopoutMenu closePopout={closePopout} />}
-        >
-            {({ onClick: openPopout }) => (
-                <div ref={buttonRef} className="vc-cc-wrap">
-                    <UserAreaButton
-                        tooltipText={tooltip}
-                        icon={<CamIcon active={active} />}
-                        role="switch"
-                        aria-checked={active}
-                        onClick={panic}
-                        onContextMenu={openPopout}
-                        className={`vc-camcrasher-btn${active ? " danger" : ""}`}
-                    />
-                </div>
-            )}
-        </Popout>
-    );
-}
-
-const CamButtonWrapped = ErrorBoundary.wrap(CamButtonAccount, { noop: true });
-
-const HeaderCamIcon = () => {
-    const { isEnabled } = settings.use(["isEnabled"]);
-    const { switched } = useCamState();
-    return <CamIcon active={isEnabled || switched} />;
-};
-
+const HeaderCamIcon = () => <CamIcon active={useCamState().active} />;
 const StaticCamIcon = () => <CamIcon active={false} />;
 
-function CamButtonHeader() {
+const CamButton = ErrorBoundary.wrap(({ header }: { header?: boolean; }) => {
     const buttonRef = useRef<HTMLDivElement>(null);
-    const { isEnabled, buttonLocation } = settings.use(["isEnabled", "buttonLocation"]);
-    const { switched } = useCamState();
-    const camOn = useStateFromStores(
-        [MediaEngineStore, SelectedChannelStore, VoiceStateStore],
-        () => cameraState() === "on"
-    );
+    const { active } = useCamState();
+    if (useCameraState() !== "on" && !active) return null;
 
-    if (buttonLocation !== "header") return null;
-    if (!camOn && !isEnabled && !switched) return null;
-
-    const active = isEnabled || switched;
-    const tooltip = active
-        ? "Show Camera (right-click for options)"
-        : "Hide Camera (right-click for options)";
+    const tooltip = `${active ? "Show" : "Hide"} Camera (right-click for options)`;
 
     return (
         <Popout
-            position="bottom"
-            align="center"
-            animation={Popout.Animation.FADE}
+            position={header ? "bottom" : "top"}
+            align={header ? "center" : "left"}
+            animation={Popout.Animation.NONE}
             spacing={4}
             targetElementRef={buttonRef}
             renderPopout={({ closePopout }) => <PopoutMenu closePopout={closePopout} />}
         >
-            {({ onClick: openPopout }) => (
-                <div
-                    ref={buttonRef}
-                    onContextMenu={openPopout}
-                    style={{ display: "flex", alignItems: "center" }}
-                >
-                    <HeaderBarButton
-                        icon={HeaderCamIcon}
-                        tooltip={tooltip}
-                        onClick={panic}
-                    />
-                </div>
-            )}
+            {({ onClick: openPopout }) => header
+                ? (
+                    <div ref={buttonRef} onContextMenu={openPopout} style={{ display: "flex", alignItems: "center" }}>
+                        <HeaderBarButton icon={HeaderCamIcon} tooltip={tooltip} onClick={panic} />
+                    </div>
+                ) : (
+                    <div ref={buttonRef} className="vc-cc-wrap">
+                        <UserAreaButton
+                            tooltipText={tooltip}
+                            icon={<CamIcon active={active} />}
+                            role="switch"
+                            aria-checked={active}
+                            onClick={panic}
+                            onContextMenu={openPopout}
+                            className={`vc-camcrasher-btn${active ? " danger" : ""}`}
+                        />
+                    </div>
+                )}
         </Popout>
     );
-}
+}, { noop: true });
 
-const CamButtonHeaderWrapped = ErrorBoundary.wrap(CamButtonHeader, { noop: true });
+const CamButtonHeader = () => settings.use(["buttonLocation"]).buttonLocation === "header" ? <CamButton header /> : null;
 
 const styles = `.vc-camcrasher-btn { color: var(--interactive-normal); margin-left: 4px; } .vc-cc-wrap { width: fit-content; min-width: 0; }`;
 
@@ -656,7 +600,7 @@ const CamCrasherPlugin = definePlugin({
 
     headerBarButton: {
         icon: StaticCamIcon,
-        render: CamButtonHeaderWrapped,
+        render: CamButtonHeader,
         priority: 7,
     },
 
@@ -665,11 +609,7 @@ const CamCrasherPlugin = definePlugin({
     },
 
     start() {
-        if (settings.store.isEnabled) {
-            suppress = true;
-            settings.store.isEnabled = false;
-            suppress = false;
-        }
+        showQuietly();
         hidden = false;
         previousDevice = null;
         keybindActive = false;
@@ -682,16 +622,18 @@ const CamCrasherPlugin = definePlugin({
 
     stop() {
         stopWatch();
+        cancelRecording();
+        showQuietly();
         hidden = false;
         holdBroadcast(false);
         if (previousDevice !== null) restoreCamera(true);
         keybindActive = false;
-        void unbindKeybind(IDS.cam, relay);
+        void suspendKeybind();
         if (buttonAdded) {
             buttonAdded = false;
             Vencord.Api.UserArea.removeUserAreaButton(BUTTON_ID);
         }
-        listeners.clear();
+        closeTone();
     },
 
     onKeybind() {

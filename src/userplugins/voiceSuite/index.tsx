@@ -7,13 +7,13 @@
 import { DataStore } from "@api/index";
 import { HeaderBarButton } from "@api/HeaderBar";
 import { definePluginSettings, Settings } from "@api/Settings";
-import { UserAreaButton } from "@api/UserArea";
-import { closeModal, ModalContent, ModalFooter, ModalHeader, ModalProps, ModalRoot, ModalSize, openModal } from "@utils/modal";
+import { addUserAreaButton, removeUserAreaButton, UserAreaButton } from "@api/UserArea";
+import { closeModal, ModalContent, ModalFooter, ModalHeader, ModalRoot, ModalSize, openModal } from "@utils/modal";
 import { useForceUpdater } from "@utils/react";
 import definePlugin, { OptionType } from "@utils/types";
-import type { VoiceState } from "@vencord/discord-types";
+import type { RenderModalProps, VoiceState } from "@vencord/discord-types";
 import { findByCodeLazy, findByPropsLazy, findStoreLazy } from "@webpack";
-import { DICTS, LANGS } from "./i18n";
+import { LANGS, loadDict } from "./i18n";
 import { cancelRecording, dropAllNative, dropNative, hasNative, nativeAccels, recordAccelerator, toElectron, tryNative } from "./keybind";
 import { ApplicationStreamingStore, ChannelStore, FluxDispatcher, GuildChannelStore, GuildMemberStore, GuildRoleStore, GuildStore, MediaEngineStore, PermissionsBits, React, RelationshipStore, SelectedChannelStore, showToast, UserStore, VoiceStateStore } from "@webpack/common";
 
@@ -31,6 +31,7 @@ const OLD_STORE = "PhantomVoice_v1";
 const OLD_SRC = "PhantomVoice_source_v1";
 const FAKE_KEY = "VoiceSuite_fakes_v1";
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const USER_BUTTON = "voice-suite";
 const ID_RE = /^\d{17,20}$/;
 const KNOWN_FAKE: Record<string, boolean> = { FakeVoiceState: true, FakeMuteAndDeafen: false };
 
@@ -38,20 +39,12 @@ type Trigger = "self_join" | "self_leave" | "user_join" | "user_leave" | "stream
 type Tri = 0 | 1 | 2;
 type TabId = "rules" | "keybinds" | "activity" | "settings" | "help";
 type AutoState = "on" | "paused" | "off";
-type BoolKey = "enabled" | "showHeaderButton" | "showUserAreaButton" | "showToasts" | "enableLogs" | "autoMute" | "resetFakesOnLeave" | "pauseWhenInvisible" | "showActivity" | "stopFirst" | "keepFakes" | "cameraHook" | "cameraFallback" | "autoReleaseCrash" | "panicShare" | "panicMute" | "panicDeafen" | "panicLeave" | "collaborate" | "keybindsEnabled";
+type BoolKey = typeof BACKUP_KEYS[number];
 
-interface Actions {
-    fakeMute: Tri;
-    fakeDeafen: Tri;
-    fakeCamera: Tri;
-    fakeStream: Tri;
-    mute: Tri;
-    deafen: Tri;
-    camera: Tri;
-    crash: Tri;
-    safeCam: Tri;
+type TriKey = "fakeMute" | "fakeDeafen" | "fakeCamera" | "fakeStream" | "mute" | "deafen" | "camera" | "crash" | "safeCam" | "stream";
+
+interface Actions extends Record<TriKey, Tri> {
     panic: boolean;
-    stream: Tri;
     disconnect: boolean;
     joinGuildId: string;
     joinChannelId: string;
@@ -103,6 +96,16 @@ const K = {
     blue: "#5678a8", pink: "#a863a0", cyan: "#4a8f96", orange: "#b87848",
 };
 
+const css = {
+    chips: { display: "flex", gap: 4, flexWrap: "wrap" },
+    bar: { display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" },
+    label: { fontSize: 11, color: K.sub, fontWeight: 700 },
+    hintText: { fontSize: 10, color: K.mute },
+    grow: { flex: 1 },
+    empty: { textAlign: "center", color: K.mute, fontSize: 12, padding: "10px 0" },
+    chipsGap: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 5 }
+} satisfies Record<string, React.CSSProperties>;
+
 const TRIGGERS: { id: Trigger; label: string; desc: string; color: string; }[] = [
     { id: "self_join", label: "I join", desc: "Runs the moment you join a matching voice channel.", color: K.green },
     { id: "self_leave", label: "I leave", desc: "Runs when you leave a matching channel. Only fake-state actions apply.", color: K.red },
@@ -123,7 +126,7 @@ const PERMS: [string, string][] = [
 ];
 
 const STAFF_PERMS = PERMS.map(p => p[0]);
-const BACKUP_KEYS: BoolKey[] = ["enabled", "showHeaderButton", "showUserAreaButton", "showToasts", "enableLogs", "autoMute", "resetFakesOnLeave", "pauseWhenInvisible", "showActivity", "stopFirst", "keepFakes", "cameraHook", "cameraFallback", "autoReleaseCrash", "panicShare", "panicMute", "panicDeafen", "panicLeave", "collaborate", "keybindsEnabled"];
+const BACKUP_KEYS = ["enabled", "showHeaderButton", "showUserAreaButton", "showToasts", "enableLogs", "autoMute", "resetFakesOnLeave", "pauseWhenInvisible", "showActivity", "stopFirst", "keepFakes", "cameraHook", "cameraFallback", "autoReleaseCrash", "panicShare", "panicMute", "panicDeafen", "panicLeave", "collaborate", "keybindsEnabled"] as const;
 const BACKUP_STR = ["safeCamera", "panicCamera", "language"] as const;
 
 const settings = definePluginSettings({
@@ -136,7 +139,7 @@ const settings = definePluginSettings({
     resetFakesOnLeave: { type: OptionType.BOOLEAN, description: "Clear all fake states when you leave voice.", default: false },
     pauseWhenInvisible: { type: OptionType.BOOLEAN, description: "Pause all rules while your status is Invisible.", default: false },
     showActivity: { type: OptionType.BOOLEAN, description: "Show the Activity tab and record recent rule runs.", default: false },
-    cameraHook: { type: OptionType.BOOLEAN, description: "Hook camera streams so Hide camera works (applies the next time the camera starts).", default: false, onChange: (v: boolean) => { if (pluginActive) { if (v) installCapture(); else uninstallCapture(); } } },
+    cameraHook: { type: OptionType.BOOLEAN, description: "Hook camera streams so Hide camera works (applies the next time the camera starts).", default: false, onChange: (v: boolean) => { if (!pluginActive) return; if (v) installCapture(); else uninstallCapture(); } },
     cameraFallback: { type: OptionType.BOOLEAN, description: "When the camera cannot be hooked, switch to the safe camera instead.", default: true },
     autoReleaseCrash: { type: OptionType.BOOLEAN, description: "Show the camera again when the camera is toggled or you change voice channel.", default: true },
     safeCamera: { type: OptionType.STRING, description: "Name (or part of it) of the safe camera.", default: "" },
@@ -147,7 +150,7 @@ const settings = definePluginSettings({
     panicLeave: { type: OptionType.BOOLEAN, description: "Panic profile: leave the voice channel.", default: false },
     stopFirst: { type: OptionType.BOOLEAN, description: "When a rule has both, run Stop/Off actions before On/Start actions.", default: true },
     keepFakes: { type: OptionType.BOOLEAN, description: "Remember fake mute, deafen and camera between restarts.", default: false },
-    language: { type: OptionType.STRING, description: "Interface language: system (follows Discord), en, it, es, fr, de or pt.", default: "system" },
+    language: { type: OptionType.STRING, description: "Interface language: system (follows Discord), en, it, es, fr, de or pt.", default: "system", onChange: () => { if (!pluginActive) return; loadLang(); rev++; emit(); } },
     collaborate: { type: OptionType.BOOLEAN, description: "Work together with FakeVoiceState and FakeMuteAndDeafen: apply and mirror their fake states.", default: true, onChange: (v: boolean) => { if (!pluginActive) return; conflictCache = null; if (v) wrapExternals(); else unwrapExternals(); emit(); } },
     keybindsEnabled: { type: OptionType.BOOLEAN, description: "Master switch for the global keybinds.", default: false, onChange: () => { if (pluginActive) scheduleKbSync(); } },
     pauseMinutes: { type: OptionType.NUMBER, description: "Default pause length in minutes.", default: 15 },
@@ -164,6 +167,9 @@ const settings = definePluginSettings({
 });
 
 let pluginActive = false;
+let session = 0;
+let loaded = false;
+let rev = 0;
 let rules: Rule[] = [];
 let compiled: Compiled[] = [];
 const lastRun = new Map<string, number>();
@@ -177,7 +183,7 @@ let trackedChannel: string | null = null;
 let joinPending = false;
 let isFakeStreamActive = false;
 let srcChoice: { id: string; name: string; } | null = null;
-let sourceList: { id: string; name: string; type: string; }[] = [];
+let sourceList: { id: string; name: string; }[] = [];
 let modalKey: string | null = null;
 let pausedUntil = 0;
 let pauseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -203,45 +209,35 @@ const fake = {
     selfVideo: false
 };
 
-const StateKeys = ["selfDeaf", "selfMute", "selfVideo"] as const;
-
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-3);
 const opt = (v: string, l: string): [string, string] => [v, l];
 const gName = (id: string) => GuildStore.getGuild(id)?.name ?? `ID ${id}`;
 const chName = (id: string) => ChannelStore.getChannel(id)?.name ?? `ID ${id}`;
 const permName = (id: string) => PERMS.find(p => p[0] === id)?.[1] ?? id;
-const dictCache: Record<string, Record<string, string>> = {};
+let lang = "en";
+let dict: Record<string, string> = {};
 
-let sysLang = "en";
-
-function resolveSystemLang() {
-    let loc = "";
-    try { loc = String((LocaleStore as any)?.locale ?? navigator.language ?? ""); } catch { loc = navigator.language ?? ""; }
-    const two = loc.toLowerCase().slice(0, 2);
-    sysLang = DICTS[two] ? two : "en";
-}
-
-function activeLang() {
-    const l = settings.store.language;
-    return !l || l === "system" ? sysLang : l;
+function loadLang() {
+    let next = settings.store.language;
+    if (!next || next === "system") {
+        try { next = String((LocaleStore as any)?.locale ?? navigator.language); } catch { next = navigator.language; }
+        next = next.toLowerCase().slice(0, 2);
+    }
+    if (next === lang) return;
+    lang = next;
+    dict = loadDict(next);
 }
 
 function tx(s: string, vars?: Record<string, string | number>): string {
-    let out = s;
-    const lang = activeLang();
-    if (lang !== "en") {
-        const d = dictCache[lang] ?? (dictCache[lang] = DICTS[lang]?.() ?? {});
-        out = d[s] ?? s;
-    }
-    if (vars) for (const k in vars) out = out.split(`{${k}}`).join(String(vars[k]));
-    return out;
+    const out = dict[s] ?? s;
+    return vars ? out.replace(/\{(\w+)\}/g, (m, k) => k in vars ? String(vars[k]) : m) : out;
 }
 
 function log(...args: unknown[]) {
     if (settings.store.enableLogs) console.log("[VoiceSuite]", ...args);
 }
 
-function notify(msg: string, type: "default" | "success" | "critical" = "message") {
+function notify(msg: string, type: "default" | "success" | "critical" = "default") {
     if (settings.store.showToasts) showToast({ text: msg, variant: type });
 }
 
@@ -257,6 +253,8 @@ function subscribe(fn: () => void) {
     listeners.add(fn);
     return () => { listeners.delete(fn); };
 }
+
+const put = (key: string, value: unknown) => { (settings.store as Record<string, unknown>)[key] = value; emit(); };
 
 function emitNow() {
     emitQueued = false;
@@ -320,7 +318,7 @@ function setEnabled(v: boolean) {
     settings.store.enabled = v;
     if (v) resumeNow(true);
     emit();
-    notify(tx(v ? "Automation resumed" : "Automation paused"), v ? "success" : "message");
+    notify(tx(v ? "Automation resumed" : "Automation paused"), v ? "success" : "default");
 }
 
 const emptyActions = (): Actions => ({
@@ -371,16 +369,18 @@ function normalize(r: any): Rule {
     return out;
 }
 
-const PRESETS: { name: string; desc: string; make: () => Rule; }[] = [
-    { name: "Hide camera from staff", desc: "Camera off when owner, admin or mod joins.", make: () => ({ ...newRule(), name: tx("Hide camera from staff"), perms: STAFF_PERMS }) },
-    { name: "Panic leave", desc: "Disconnect when staff joins.", make: () => ({ ...newRule(), name: tx("Panic leave"), perms: STAFF_PERMS, actions: { ...emptyActions(), disconnect: true } }) },
-    { name: "Stop share near staff", desc: "Stop your screenshare when staff joins.", make: () => ({ ...newRule(), name: tx("Stop share near staff"), perms: STAFF_PERMS, actions: { ...emptyActions(), stream: 2 } }) },
-    { name: "Ghost join", desc: "Fake mute and deafen on every join.", make: () => ({ ...newRule(), name: tx("Ghost join"), trigger: "self_join", actions: { ...emptyActions(), fakeMute: 1, fakeDeafen: 1 } }) },
-    { name: "Camera off on join", desc: "Turns your camera off whenever you join.", make: () => ({ ...newRule(), name: tx("Camera off on join"), trigger: "self_join", actions: { ...emptyActions(), camera: 2 } }) },
-    { name: "Auto share on join", desc: "Starts your screenshare after joining.", make: () => ({ ...newRule(), name: tx("Auto share on join"), trigger: "self_join", delay: 3, actions: { ...emptyActions(), stream: 1 } }) },
-    { name: "Stealth join", desc: "Manual: fake mute + deafen, then join a channel you pick.", make: () => ({ ...newRule(), name: tx("Stealth join"), trigger: "manual", actions: { ...emptyActions(), fakeMute: 1, fakeDeafen: 1 } }) },
-    { name: "Reset on leave", desc: "Clears every fake state when you leave voice.", make: () => ({ ...newRule(), name: tx("Reset on leave"), trigger: "self_leave", actions: { ...emptyActions(), fakeMute: 2, fakeDeafen: 2, fakeCamera: 2 } }) },
+const PRESETS: { name: string; desc: string; patch: Partial<Rule>; act?: Partial<Actions>; }[] = [
+    { name: "Hide camera from staff", desc: "Camera off when owner, admin or mod joins.", patch: { perms: STAFF_PERMS } },
+    { name: "Panic leave", desc: "Disconnect when staff joins.", patch: { perms: STAFF_PERMS }, act: { disconnect: true } },
+    { name: "Stop share near staff", desc: "Stop your screenshare when staff joins.", patch: { perms: STAFF_PERMS }, act: { stream: 2 } },
+    { name: "Ghost join", desc: "Fake mute and deafen on every join.", patch: { trigger: "self_join" }, act: { fakeMute: 1, fakeDeafen: 1 } },
+    { name: "Camera off on join", desc: "Turns your camera off whenever you join.", patch: { trigger: "self_join" } },
+    { name: "Auto share on join", desc: "Starts your screenshare after joining.", patch: { trigger: "self_join", delay: 3 }, act: { stream: 1 } },
+    { name: "Stealth join", desc: "Manual: fake mute + deafen, then join a channel you pick.", patch: { trigger: "manual" }, act: { fakeMute: 1, fakeDeafen: 1 } },
+    { name: "Reset on leave", desc: "Clears every fake state when you leave voice.", patch: { trigger: "self_leave" }, act: { fakeMute: 2, fakeDeafen: 2, fakeCamera: 2 } },
 ];
+
+const fromPreset = (p: typeof PRESETS[number]): Rule => ({ ...newRule(), ...p.patch, name: tx(p.name), actions: { ...emptyActions(), ...(p.act ?? { camera: 2 }) } });
 
 function compileRule(rule: Rule): Compiled {
     const bits = PermissionsBits as unknown as Record<string, bigint>;
@@ -395,6 +395,9 @@ function compileRule(rule: Rule): Compiled {
 
 function rebuild() {
     compiled = rules.filter(r => r.enabled).map(compileRule);
+    const ids = new Set(rules.map(r => r.id));
+    for (const m of [lastRun, ran, stats]) for (const id of m.keys()) if (!ids.has(id)) m.delete(id);
+    rev++;
 }
 
 function flush() {
@@ -434,10 +437,7 @@ function sendFakeStreamState() {
         } else {
             const currentUserId = UserStore?.getCurrentUser()?.id;
             if (!currentUserId) return;
-            const streamKey = guildId
-                ? `guild:${guildId}:${channelId}:${currentUserId}`
-                : `call:${channelId}:${currentUserId}`;
-            socket.send(19, { stream_key: streamKey });
+            socket.send(19, { stream_key: streamKeyFor(guildId, channelId, currentUserId) });
         }
     } catch { }
 }
@@ -447,7 +447,7 @@ function setFakeStream(on: boolean) {
     isFakeStreamActive = on;
     sendFakeStreamState();
     emit();
-    notify(tx(on ? "Fake stream on" : "Fake stream off"), on ? "success" : "message");
+    notify(tx(on ? "Fake stream on" : "Fake stream off"), on ? "success" : "default");
 }
 
 function onGoLiveSource(e?: { settings?: { desktopSettings?: { sourceId?: string; }; }; }) {
@@ -491,12 +491,14 @@ function stopAnyStream() {
     else stopRealOnly();
 }
 
+async function getSources(types: string[]): Promise<{ id: string; name: string; }[]> {
+    const res: any[] | undefined = await (window as any).DiscordNative?.desktopCapture?.getDesktopCaptureSources?.({ types, thumbnailSize: { width: 0, height: 0 } });
+    return (res ?? []).map(x => ({ id: String(x.id), name: String(x.name) }));
+}
+
 async function loadSources() {
-    const dn = (window as any).DiscordNative?.desktopCapture;
-    if (!dn?.getDesktopCaptureSources) return;
     try {
-        const res: any[] = await dn.getDesktopCaptureSources({ types: ["screen", "window"], thumbnailSize: { width: 1, height: 1 } });
-        sourceList = (res ?? []).map(x => ({ id: String(x.id), name: String(x.name), type: String(x.id).startsWith("screen") ? "screen" : "window" }));
+        sourceList = await getSources(["screen", "window"]);
         emit();
     } catch { }
 }
@@ -509,21 +511,12 @@ function pickSource(id: string) {
     emit();
 }
 
-async function resolveSource() {
-    if (srcChoice) return srcChoice;
-    const dn = (window as any).DiscordNative?.desktopCapture;
-    if (!dn?.getDesktopCaptureSources) return null;
-    const res: any[] = await dn.getDesktopCaptureSources({ types: ["screen"], thumbnailSize: { width: 1, height: 1 } });
-    const first = res?.[0];
-    return first ? { id: String(first.id), name: String(first.name) } : null;
-}
-
 async function startRealStream() {
     const channelId = SelectedChannelStore.getVoiceChannelId();
     if (!channelId) { fail(tx("Join a voice channel first")); return; }
     if (hasActiveStream()) return;
     try {
-        const src = await resolveSource();
+        const src = srcChoice ?? (await getSources(["screen"]))[0];
         if (!src) { fail(tx("No screen source found")); return; }
         isFakeStreamActive = false;
         streamStart(ChannelStore.getChannel(channelId)?.guild_id ?? null, channelId, {
@@ -537,7 +530,7 @@ async function startRealStream() {
     }
 }
 
-const hooked = new Map<any, { own: boolean; orig: any; }>();
+let hooked: { sock: any; own: boolean; orig: any; } | null = null;
 
 function applyFakeToPayload(d: any) {
     if (!d || typeof d !== "object") return;
@@ -558,34 +551,37 @@ function ensureHook() {
     wrapExternals();
     try {
         const sock = GatewaySocket?.getSocket?.();
-        if (!sock || hooked.has(sock) || typeof sock.send !== "function") return;
+        if (!sock || hooked?.sock === sock || typeof sock.send !== "function") return;
+        unhook();
         const own = Object.prototype.hasOwnProperty.call(sock, "send");
         const orig = sock.send;
         sock.send = function (this: any, op: number, d: any, ...rest: any[]) {
             if (op === 4) applyFakeToPayload(d);
             return orig.call(this, op, d, ...rest);
         };
-        hooked.set(sock, { own, orig });
-        if (hooked.size > 3) hooked.delete(hooked.keys().next().value);
+        hooked = { sock, own, orig };
     } catch { }
 }
 
 function unhook() {
-    for (const [sock, h] of hooked) {
-        try { if (h.own) sock.send = h.orig; else delete sock.send; } catch { }
-    }
-    hooked.clear();
+    if (!hooked) return;
+    const { sock, own, orig } = hooked;
+    hooked = null;
+    try { if (own) sock.send = orig; else delete sock.send; } catch { }
 }
 
 let fakeSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
+function saveFakes() {
+    if (fakeSaveTimer) clearTimeout(fakeSaveTimer);
+    fakeSaveTimer = null;
+    void DataStore.set(FAKE_KEY, { m: fake._selfMute, d: fake.selfDeaf, v: fake.selfVideo });
+}
+
 function persistFakes() {
     if (!settings.store.keepFakes) return;
     if (fakeSaveTimer) clearTimeout(fakeSaveTimer);
-    fakeSaveTimer = setTimeout(() => {
-        fakeSaveTimer = null;
-        void DataStore.set(FAKE_KEY, { m: fake._selfMute, d: fake.selfDeaf, v: fake.selfVideo });
-    }, 600);
+    fakeSaveTimer = setTimeout(saveFakes, 600);
 }
 
 function pushState() {
@@ -618,14 +614,16 @@ function pushState() {
     }
 }
 
-type FakeKey = "selfMute" | "selfDeaf" | "selfVideo";
+type FakeKey = typeof FAKE_KEYS[number];
 const FAKE_FLAG: Record<FakeKey, "mute" | "deaf" | "video"> = { selfMute: "mute", selfDeaf: "deaf", selfVideo: "video" };
+const FAKE_KEYS = ["selfMute", "selfDeaf", "selfVideo"] as const;
 const extWrapped = new Map<string, { plugin: any; orig: any; }>();
-const extMask = { mute: false, deaf: false, video: false };
-let extLast = { mute: false, deaf: false, video: false };
+const noFakes = () => ({ mute: false, deaf: false, video: false });
+const extMask = noFakes();
+let extLast = noFakes();
 
 function readExternal() {
-    const r = { mute: false, deaf: false, video: false };
+    const r = noFakes();
     for (const { plugin, orig } of extWrapped.values()) {
         try {
             const pr: any = { selfMute: false, selfDeaf: false, selfVideo: false };
@@ -641,9 +639,13 @@ function readExternal() {
 function syncExternal() {
     const cur = readExternal();
     let changed = false;
-    if (cur.mute !== extLast.mute) { extMask.mute = false; fake.selfMute = cur.mute; changed = true; }
-    if (cur.deaf !== extLast.deaf) { extMask.deaf = false; fake.selfDeaf = cur.deaf; changed = true; }
-    if (cur.video !== extLast.video) { extMask.video = false; fake.selfVideo = cur.video; changed = true; }
+    for (const key of FAKE_KEYS) {
+        const flag = FAKE_FLAG[key];
+        if (cur[flag] === extLast[flag]) continue;
+        extMask[flag] = false;
+        fake[key] = cur[flag];
+        changed = true;
+    }
     extLast = cur;
     if (changed) emit();
     return cur;
@@ -663,11 +665,7 @@ function wrapExternals() {
                 const out = orig.call(this, e);
                 syncExternal();
                 const o = out ?? e;
-                if (o) {
-                    if (extMask.mute) o.selfMute = before.selfMute;
-                    if (extMask.deaf) o.selfDeaf = before.selfDeaf;
-                    if (extMask.video) o.selfVideo = before.selfVideo;
-                }
+                if (o) for (const key of FAKE_KEYS) if (extMask[FAKE_FLAG[key]]) o[key] = before[key];
                 return out;
             };
             extWrapped.set(name, { plugin, orig });
@@ -681,8 +679,8 @@ function unwrapExternals() {
         try { plugin.modifyVoiceState = orig; } catch { }
     }
     extWrapped.clear();
-    extMask.mute = extMask.deaf = extMask.video = false;
-    extLast = { mute: false, deaf: false, video: false };
+    Object.assign(extMask, noFakes());
+    extLast = noFakes();
 }
 
 function effectiveFake() {
@@ -722,11 +720,9 @@ function driveExternal(flag: "mute" | "deaf" | "video", on: boolean) {
             }
         } catch { }
     }
-    if (did) {
-        extDriveAt = Date.now();
-        extLast = readExternal();
-    }
-    return did;
+    if (!did) return;
+    extDriveAt = Date.now();
+    extLast = readExternal();
 }
 
 function applyFake(key: FakeKey, on: boolean) {
@@ -737,43 +733,40 @@ function applyFake(key: FakeKey, on: boolean) {
     if (!on && readExternal()[flag]) extMask[flag] = true;
 }
 
+function applyFakes(m: boolean, d: boolean, v: boolean) {
+    applyFake("selfMute", m);
+    applyFake("selfDeaf", d);
+    applyFake("selfVideo", v);
+}
+
+const FAKE_LABEL: Record<FakeKey, string> = { selfMute: "Fake mute", selfDeaf: "Fake deafen", selfVideo: "Fake camera" };
+
 function setFake(key: FakeKey, value: boolean) {
     applyFake(key, value);
     emit();
     pushState();
-    const msg = key === "selfMute" ? (value ? "Fake mute on" : "Fake mute off") : key === "selfDeaf" ? (value ? "Fake deafen on" : "Fake deafen off") : (value ? "Fake camera on" : "Fake camera off");
-    notify(tx(msg), value ? "success" : "message");
+    notify(tx(`${FAKE_LABEL[key]} ${value ? "on" : "off"}`), value ? "success" : "default");
 }
 
 function setFakeCombo(m: boolean, d: boolean, v: boolean) {
-    applyFake("selfMute", m);
-    applyFake("selfDeaf", d);
-    applyFake("selfVideo", v);
+    applyFakes(m, d, v);
     emit();
     pushState();
     notify(tx(m || d || v ? "Fake states applied" : "Fake states cleared"), "success");
 }
 
 function resetFakes() {
-    applyFake("selfMute", false);
-    applyFake("selfDeaf", false);
-    applyFake("selfVideo", false);
+    applyFakes(false, false, false);
     if (isFakeStreamActive) { isFakeStreamActive = false; sendFakeStreamState(); }
     emit();
     pushState();
     notify(tx("All fake states reset"), "success");
 }
 
-function toggleRealMute() {
-    try { MediaEngineActions.toggleSelfMute(); } catch { }
+function toggleReal(kind: "Mute" | "Deaf") {
+    try { MediaEngineActions[`toggleSelf${kind}`](); } catch { }
     emit();
-    notify(tx("Mute toggled"));
-}
-
-function toggleRealDeaf() {
-    try { MediaEngineActions.toggleSelfDeaf(); } catch { }
-    emit();
-    notify(tx("Deafen toggled"));
+    notify(tx(kind === "Mute" ? "Mute toggled" : "Deafen toggled"));
 }
 
 declare const MediaStreamTrackProcessor: any;
@@ -787,24 +780,15 @@ let fallbackUsed = false;
 let lastSwitchAt = 0;
 let camGuardUntil = 0;
 let originalGetUserMedia: any = null;
+let ownGetUserMedia = false;
 let capRestorers: (() => void)[] = [];
 const wrappedTracks = new WeakSet<object>();
 const sentTracks = new Set<object>();
 
-function setRealMute(on: boolean): boolean {
+function setReal(kind: "Mute" | "Deaf", on: boolean): boolean {
     try {
-        if ((MediaEngineStore as any).isSelfMute() === on) return false;
-        MediaEngineActions.toggleSelfMute();
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-function setRealDeaf(on: boolean): boolean {
-    try {
-        if ((MediaEngineStore as any).isSelfDeaf() === on) return false;
-        MediaEngineActions.toggleSelfDeaf();
+        if ((MediaEngineStore as any)[`isSelf${kind}`]() === on) return false;
+        MediaEngineActions[`toggleSelf${kind}`]();
         return true;
     } catch {
         return false;
@@ -840,50 +824,51 @@ function wrapStream(stream: MediaStream): MediaStream {
     if (!track || (track.getSettings() as any).displaySurface) return stream;
     const processor = new MediaStreamTrackProcessor({ track });
     const generator = new MediaStreamTrackGenerator({ kind: "video" });
-    wrappedTracks.add(generator);
+    const outs = new Set<any>();
+    const claim = (t: any, onStop?: () => void) => {
+        wrappedTracks.add(t);
+        outs.add(t);
+        const stop = t.stop.bind(t);
+        t.stop = () => {
+            outs.delete(t);
+            if (sentTracks.delete(t)) emit();
+            onStop?.();
+            stop();
+        };
+        const clone = t.clone?.bind(t);
+        if (clone) t.clone = () => claim(clone());
+        return t;
+    };
+    claim(generator, () => track.stop());
 
     let last: VideoFrame | null = null;
+    const release = () => {
+        last?.close();
+        last = null;
+    };
 
     processor.readable
         .pipeThrough(new TransformStream<VideoFrame, VideoFrame>({
             transform(frame, controller) {
-                if (!crashed) {
-                    last?.close();
-                    last = frame.clone();
-                    controller.enqueue(frame);
+                if (crashed && last) {
+                    const { timestamp } = frame;
+                    frame.close();
+                    controller.enqueue(new VideoFrame(last, { timestamp }));
                     return;
                 }
-                const ts = frame.timestamp;
-                if (!last) {
-                    last = frame.clone();
-                    controller.enqueue(frame);
-                    return;
-                }
-                frame.close();
-                controller.enqueue(new VideoFrame(last, { timestamp: ts }));
-            },
-            flush() {
-                last?.close();
-                last = null;
+                if (crashed) last = frame.clone();
+                else release();
+                controller.enqueue(frame);
             }
         }))
         .pipeTo(generator.writable)
-        .catch(() => { });
+        .catch(() => { })
+        .finally(() => {
+            release();
+            for (const t of outs) if (sentTracks.delete(t)) emit();
+            outs.clear();
+        });
 
-    const stop = generator.stop.bind(generator);
-    generator.stop = () => {
-        if (sentTracks.delete(generator)) emit();
-        track.stop();
-        stop();
-    };
-    const cloneTrack = generator.clone?.bind(generator);
-    if (cloneTrack) {
-        generator.clone = () => {
-            const copy = cloneTrack();
-            wrappedTracks.add(copy);
-            return copy;
-        };
-    }
     return new MediaStream([generator, ...stream.getAudioTracks()]);
 }
 
@@ -905,6 +890,7 @@ function installCapture() {
     if (originalGetUserMedia || typeof MediaStreamTrackProcessor === "undefined") return;
     const md = navigator.mediaDevices as any;
     originalGetUserMedia = md.getUserMedia;
+    ownGetUserMedia = Object.hasOwn(md, "getUserMedia");
     md.getUserMedia = async function (constraints?: MediaStreamConstraints) {
         const stream = await originalGetUserMedia.call(md, constraints);
         const video = constraints?.video;
@@ -918,7 +904,9 @@ function installCapture() {
 
 function uninstallCapture() {
     if (!originalGetUserMedia) return;
-    delete (navigator.mediaDevices as any).getUserMedia;
+    const md = navigator.mediaDevices as any;
+    if (ownGetUserMedia) md.getUserMedia = originalGetUserMedia;
+    else delete md.getUserMedia;
     originalGetUserMedia = null;
     capRestorers.forEach(fn => fn());
     capRestorers = [];
@@ -1005,8 +993,8 @@ function panic() {
     if (st.panicCamera === "hide") crashCamera(true);
     else if (st.panicCamera === "off") setCamera(false);
     if (st.panicShare) stopAnyStream();
-    if (st.panicMute) setRealMute(true);
-    if (st.panicDeafen) setRealDeaf(true);
+    if (st.panicMute) setReal("Mute", true);
+    if (st.panicDeafen) setReal("Deaf", true);
     if (st.panicLeave) disconnectVoice();
     emit();
     notify(tx("Panic profile executed"), "success");
@@ -1076,24 +1064,29 @@ function record(r: Rule, userId?: string) {
     const who = userId ? UserStore.getUser(userId)?.username : undefined;
     activity.unshift({ t: s.t, text: who ? `${r.name} · ${who}` : r.name });
     if (activity.length > 30) activity.length = 30;
+    rev++;
 }
+
+const ACT_FAKES = [["fakeMute", "selfMute"], ["fakeDeafen", "selfDeaf"], ["fakeCamera", "selfVideo"]] as const;
 
 function runRule(r: Rule, userId?: string) {
     const a = r.actions;
-    const snap = { m: fake._selfMute, d: fake.selfDeaf, v: fake.selfVideo, s: isFakeStreamActive };
     const wasFake = isFakeStreamActive;
+    const snap = { fakeMute: fake._selfMute, fakeDeafen: fake.selfDeaf, fakeCamera: fake.selfVideo };
     let dirty = false;
     let realToggled = false;
     let stopIssued = false;
 
+    const fakes = (want: Tri) => {
+        for (const [act, key] of ACT_FAKES) if (a[act] === want) { applyFake(key, want === 1); dirty = true; }
+    };
+
     const offs = () => {
         if (a.panic) panic();
-        if (a.fakeMute === 2) { applyFake("selfMute", false); dirty = true; }
-        if (a.fakeDeafen === 2) { applyFake("selfDeaf", false); dirty = true; }
-        if (a.fakeCamera === 2) { applyFake("selfVideo", false); dirty = true; }
+        fakes(2);
         if (a.fakeStream === 2) setFakeStream(false);
-        if (a.mute === 2 && setRealMute(false)) realToggled = true;
-        if (a.deafen === 2 && setRealDeaf(false)) realToggled = true;
+        if (a.mute === 2 && setReal("Mute", false)) realToggled = true;
+        if (a.deafen === 2 && setReal("Deaf", false)) realToggled = true;
         if (a.camera === 2) setCamera(false);
         if (a.crash === 2) crashCamera(false);
         if (a.safeCam === 2 && previousDevice !== null) restoreCamera();
@@ -1101,15 +1094,13 @@ function runRule(r: Rule, userId?: string) {
     };
 
     const ons = () => {
-        if (a.fakeMute === 1) { applyFake("selfMute", true); dirty = true; }
-        if (a.fakeDeafen === 1) { applyFake("selfDeaf", true); dirty = true; }
-        if (a.fakeCamera === 1) { applyFake("selfVideo", true); dirty = true; }
+        fakes(1);
         if (a.fakeStream === 1) {
             if (stopIssued) delayed(() => setFakeStream(true), 900);
             else setFakeStream(true);
         }
-        if (a.deafen === 1 && setRealDeaf(true)) realToggled = true;
-        if (a.mute === 1 && setRealMute(true)) realToggled = true;
+        if (a.deafen === 1 && setReal("Deaf", true)) realToggled = true;
+        if (a.mute === 1 && setReal("Mute", true)) realToggled = true;
         if (a.crash === 1) crashCamera(true);
         if (a.safeCam === 1 && previousDevice === null) switchCamera();
         if (a.camera === 1) setCamera(true);
@@ -1135,10 +1126,8 @@ function runRule(r: Rule, userId?: string) {
     }
     if (r.revertAfter > 0 && (a.fakeMute || a.fakeDeafen || a.fakeCamera || a.fakeStream || a.stream === 1 || a.crash === 1 || a.safeCam === 1)) {
         delayed(() => {
-            if (a.fakeMute) { fake._selfMute = snap.m; extMask.mute = false; }
-            if (a.fakeDeafen) { fake.selfDeaf = snap.d; extMask.deaf = false; }
-            if (a.fakeCamera) { fake.selfVideo = snap.v; extMask.video = false; }
-            if (a.fakeStream) setFakeStream(snap.s);
+            for (const [act, key] of ACT_FAKES) if (a[act]) { fake[key] = snap[act]; extMask[FAKE_FLAG[key]] = false; }
+            if (a.fakeStream) setFakeStream(wasFake);
             if (a.stream === 1) stopRealOnly();
             if (a.crash === 1) crashCamera(false);
             if (a.safeCam === 1 && previousDevice !== null) restoreCamera();
@@ -1192,8 +1181,9 @@ function onVoiceStates(voiceStates: VoiceState[]) {
     if (!pluginActive) return;
     const me = UserStore.getCurrentUser()?.id;
     if (!me) return;
-    const active = compiled.length > 0 && isActive();
     const myChannel = SelectedChannelStore.getVoiceChannelId();
+    let on: boolean | undefined;
+    const active = () => on ??= compiled.length > 0 && isActive();
     for (const s of voiceStates) {
         const { userId, channelId, oldChannelId } = s;
         if (userId === me) {
@@ -1203,18 +1193,14 @@ function onVoiceStates(voiceStates: VoiceState[]) {
             trackedChannel = next;
             if (prev) {
                 if (!next && !joinPending) isFakeStreamActive = false;
-                if (!next && settings.store.resetFakesOnLeave) {
-                    applyFake("selfMute", false);
-                    applyFake("selfDeaf", false);
-                    applyFake("selfVideo", false);
-                }
-                if (active) fireTrigger("self_leave", prev, me);
+                if (!next && settings.store.resetFakesOnLeave) applyFakes(false, false, false);
+                if (active()) fireTrigger("self_leave", prev, me);
             }
             if (next) {
                 joinPending = false;
                 ensureHook();
                 if (isFakeStreamActive) delayed(() => { if (isFakeStreamActive) sendFakeStreamState(); }, 1500);
-                if (active) {
+                if (active()) {
                     fireTrigger("self_join", next, me);
                     scanPresent(next, me);
                 }
@@ -1222,9 +1208,8 @@ function onVoiceStates(voiceStates: VoiceState[]) {
             emit();
             continue;
         }
-        if (!active || !myChannel) continue;
-        if (channelId === myChannel && oldChannelId !== myChannel) fireTrigger("user_join", myChannel, userId);
-        else if (oldChannelId === myChannel && channelId !== myChannel) fireTrigger("user_leave", myChannel, userId);
+        if (!myChannel || (channelId === myChannel) === (oldChannelId === myChannel) || !active()) continue;
+        fireTrigger(channelId === myChannel ? "user_join" : "user_leave", myChannel, userId);
     }
 }
 
@@ -1250,24 +1235,27 @@ function enforceTrigger(r: Rule) {
     const a = r.actions;
     if (r.trigger === "stream_start" || r.trigger === "stream_stop") { a.stream = 0; a.fakeStream = 0; }
     if (r.trigger !== "self_leave") return;
-    a.disconnect = false; a.joinChannelId = ""; a.joinGuildId = "";
-    a.mute = 0; a.deafen = 0; a.camera = 0; a.crash = 0; a.safeCam = 0; a.panic = false; a.fakeStream = 0; a.stream = 0;
+    const { fakeMute, fakeDeafen, fakeCamera, toast } = a;
+    Object.assign(a, emptyActions(), { fakeMute, fakeDeafen, fakeCamera, toast });
 }
 
-function actionList(r: Rule) {
-    const a = r.actions;
+const ACTION_TEXT = [
+    ["fakeMute", "fake mute on", "fake mute off"],
+    ["fakeDeafen", "fake deafen on", "fake deafen off"],
+    ["fakeCamera", "fake camera on", "fake camera off"],
+    ["fakeStream", "fake stream on", "fake stream off"],
+    ["mute", "mute me", "unmute me"],
+    ["deafen", "deafen me", "undeafen me"],
+    ["camera", "turn my camera on", "turn my camera off"],
+    ["crash", "hide my camera", "show my camera again"],
+    ["safeCam", "switch to my safe camera", "restore my camera"],
+] as const;
+
+function actionList({ actions: a }: Rule) {
     const p: string[] = [];
     if (a.disconnect) p.push(tx("disconnect from voice"));
     if (a.joinChannelId) p.push(tx("join #{name}", { name: chName(a.joinChannelId) }));
-    if (a.fakeMute) p.push(tx(a.fakeMute === 1 ? "fake mute on" : "fake mute off"));
-    if (a.fakeDeafen) p.push(tx(a.fakeDeafen === 1 ? "fake deafen on" : "fake deafen off"));
-    if (a.fakeCamera) p.push(tx(a.fakeCamera === 1 ? "fake camera on" : "fake camera off"));
-    if (a.fakeStream) p.push(tx(a.fakeStream === 1 ? "fake stream on" : "fake stream off"));
-    if (a.mute) p.push(tx(a.mute === 1 ? "mute me" : "unmute me"));
-    if (a.deafen) p.push(tx(a.deafen === 1 ? "deafen me" : "undeafen me"));
-    if (a.camera) p.push(tx(a.camera === 1 ? "turn my camera on" : "turn my camera off"));
-    if (a.crash) p.push(tx(a.crash === 1 ? "hide my camera" : "show my camera again"));
-    if (a.safeCam) p.push(tx(a.safeCam === 1 ? "switch to my safe camera" : "restore my camera"));
+    for (const [key, on, off] of ACTION_TEXT) if (a[key]) p.push(tx(a[key] === 1 ? on : off));
     if (a.panic) p.push(tx("run my Panic profile"));
     if (a.stream) p.push(tx(a.stream === 1 ? "start my screenshare" : "stop my screenshare"));
     if (a.toast) p.push(tx("show a toast"));
@@ -1347,10 +1335,6 @@ function warnings(r: Rule) {
     if (r.roleIds.length && !r.guildIds.length) w.push(tx("Roles belong to one server: add that server in Where."));
     w.push(...pairNotes(a).w);
     return w;
-}
-
-function infos(r: Rule) {
-    return pairNotes(r.actions).i;
 }
 
 function previewMatches(r: Rule): string[] | null {
@@ -1461,6 +1445,7 @@ function importBackup(mode: "add" | "replace"): Promise<string> {
                 resolve(tx("Import failed: invalid file"));
             }
         };
+        inp.oncancel = () => resolve("");
         inp.click();
     });
 }
@@ -1481,38 +1466,43 @@ function Glyph({ state, className, width = 24, height = 24, color }: { state: Au
 
 type IconProps = { className?: string; width?: number | string; height?: number | string; color?: string; };
 const IconOn = (p: IconProps) => <Glyph state="on" {...p} />;
-const IconPaused = (p: IconProps) => <Glyph state="paused" {...p} />;
-const IconOff = (p: IconProps) => <Glyph state="off" {...p} />;
-const ICONS = { on: IconOn, paused: IconPaused, off: IconOff };
+const ICONS = {
+    on: IconOn,
+    paused: (p: IconProps) => <Glyph state="paused" {...p} />,
+    off: (p: IconProps) => <Glyph state="off" {...p} />
+};
 
 function openSuite() {
     if (!pluginActive) return;
-    resolveSystemLang();
+    loadLang();
     wrapExternals();
     if (modalKey) { try { closeModal(modalKey); } catch { } }
     modalKey = openModal(props => <SuiteModal modalProps={props} />);
 }
 
-function useSuiteState(key: "showHeaderButton" | "showUserAreaButton"): AutoState | null {
-    const s = settings.use([key, "enabled"]);
-    const [, bump] = React.useReducer((x: number) => x + 1, 0);
-    React.useEffect(() => subscribe(bump as () => void), []);
-    if (!pluginActive || !s[key]) return null;
-    return autoState();
+const HEADER_KEYS: ["showHeaderButton", "enabled"] = ["showHeaderButton", "enabled"];
+const AREA_KEYS: ["showUserAreaButton", "enabled"] = ["showUserAreaButton", "enabled"];
+const snapshot = () => pluginActive ? autoState() + lang : "";
+
+function useSuiteState(keys: typeof HEADER_KEYS | typeof AREA_KEYS): AutoState | null {
+    const s: Record<string, unknown> = settings.use(keys as typeof HEADER_KEYS);
+    const [, sync] = React.useReducer(snapshot, null, snapshot);
+    React.useEffect(() => subscribe(sync), []);
+    return pluginActive && s[keys[0]] ? autoState() : null;
 }
 
+const suiteTip = (st: AutoState) => tx(st === "on" ? "Voice Suite: automation ON" : st === "paused" ? "Voice Suite: automation paused" : "Voice Suite: automation OFF");
+
 function SuiteHeaderButton() {
-    const st = useSuiteState("showHeaderButton");
+    const st = useSuiteState(HEADER_KEYS);
     if (!st) return null;
-    const tip = tx(st === "on" ? "Voice Suite: automation ON" : st === "paused" ? "Voice Suite: automation paused" : "Voice Suite: automation OFF");
-    return <HeaderBarButton icon={ICONS[st]} tooltip={tip} onClick={openSuite} />;
+    return <HeaderBarButton icon={ICONS[st]} tooltip={suiteTip(st)} onClick={openSuite} />;
 }
 
 function SuiteUserAreaButton() {
-    const st = useSuiteState("showUserAreaButton");
+    const st = useSuiteState(AREA_KEYS);
     if (!st) return null;
-    const tip = tx(st === "on" ? "Voice Suite: automation ON" : st === "paused" ? "Voice Suite: automation paused" : "Voice Suite: automation OFF");
-    return <UserAreaButton tooltipText={tip} icon={<Glyph state={st} width={20} height={20} />} onClick={openSuite} />;
+    return <UserAreaButton tooltipText={suiteTip(st)} icon={<Glyph state={st} width={20} height={20} />} onClick={openSuite} />;
 }
 
 function Chip({ label, active, color = K.accent, disabled, onClick, title, big, tint }: { label: string; active?: boolean; color?: string; disabled?: boolean; onClick?: () => void; title?: string; big?: boolean; tint?: boolean; }) {
@@ -1530,9 +1520,7 @@ function Chip({ label, active, color = K.accent, disabled, onClick, title, big, 
     );
 }
 
-function QChip(p: React.ComponentProps<typeof Chip>) {
-    return <Chip big {...p} />;
-}
+const QChip = (p: React.ComponentProps<typeof Chip>) => <Chip big {...p} />;
 
 function Toggle({ value, onChange, disabled }: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean; }) {
     return (
@@ -1547,13 +1535,15 @@ function Toggle({ value, onChange, disabled }: { value: boolean; onChange: (v: b
     );
 }
 
+const SetToggle = ({ k }: { k: BoolKey; }) => <Toggle value={!!settings.store[k]} onChange={v => put(k, v)} />;
+
 function Sec({ n, title, hint, color = K.accent, children }: { n?: number; title: string; hint?: string; color?: string; children: React.ReactNode; }) {
     return (
         <div style={{ background: K.card, border: `1px solid ${K.soft}`, borderRadius: 9, padding: "8px 11px", marginBottom: 7 }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: 7, marginBottom: 5 }}>
                 {n !== undefined && <span style={{ fontSize: 11, fontWeight: 900, color }}>{n}</span>}
                 <span style={{ fontSize: 12, fontWeight: 800, color }}>{title}</span>
-                {hint && <span style={{ fontSize: 10, color: K.mute }}>{hint}</span>}
+                {hint && <span style={css.hintText}>{hint}</span>}
             </div>
             {children}
         </div>
@@ -1565,7 +1555,7 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "3px 0" }}>
             <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: K.text }}>{label}</div>
-                {hint && <div style={{ fontSize: 10, color: K.mute }}>{hint}</div>}
+                {hint && <div style={css.hintText}>{hint}</div>}
             </div>
             <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>{children}</div>
         </div>
@@ -1638,7 +1628,7 @@ function NumField({ value, onCommit, min = 0, max = 1000000, width = 60 }: { val
 function Mini({ label, children }: { label: string; children: React.ReactNode; }) {
     return (
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 11, color: K.sub, fontWeight: 700 }}>{label}</span>
+            <span style={css.label}>{label}</span>
             {children}
         </div>
     );
@@ -1772,7 +1762,7 @@ function IdList({ ids, onChange, kind, guildIds = [], color, label, hint }: { id
                             <div key={id} style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 6px", marginBottom: 2, borderRadius: 6, background: K.card2 }}>
                                 <div style={{ width: 7, height: 7, borderRadius: 4, background: role?.color || color, flexShrink: 0 }} />
                                 {editIdx === i
-                                    ? <div style={{ flex: 1 }}><Field value={editVal} mono onChange={setEditVal} onEnter={() => saveEdit(i)} onBlur={() => saveEdit(i)} /></div>
+                                    ? <div style={css.grow}><Field value={editVal} mono onChange={setEditVal} onEnter={() => saveEdit(i)} onBlur={() => saveEdit(i)} /></div>
                                     : <div role="button" title={tx("Click to edit")} onClick={() => { setEditIdx(i); setEditVal(id); }} style={{ fontFamily: "monospace", fontSize: 11, color: K.sub, cursor: "text", userSelect: "text" }}>{id}</div>}
                                 <div style={{ flex: 1, minWidth: 0, fontSize: 11, fontWeight: 700, color: name ? K.text : K.mute, fontStyle: name ? "normal" : "italic", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                     {name ?? tx(kind === "user" ? "unknown user" : "role not found")}
@@ -1797,16 +1787,16 @@ function IdList({ ids, onChange, kind, guildIds = [], color, label, hint }: { id
 function OrderBar() {
     const first = settings.store.stopFirst;
     const pill = (c: string): React.CSSProperties => ({ fontSize: 10, fontWeight: 800, padding: "1px 7px", borderRadius: 6, color: c, border: `1px solid ${c}`, background: `${c}22` });
-    const offs = <span style={pill(K.red)}>{tx("Off · Stop · Unmute · Undeafen · Camera off · Release · Panic")}</span>;
-    const ons = <span style={pill(K.green)}>{tx("On · Start · Mute · Deafen · Crash · Camera on · Join")}</span>;
+    const offs = <span style={pill(K.red)}>{tx("Off · Stop · Unmute · Undeafen · Camera off · Show · Panic")}</span>;
+    const ons = <span style={pill(K.green)}>{tx("On · Start · Mute · Deafen · Hide · Camera on · Join")}</span>;
     return (
         <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
-            <span style={{ fontSize: 11, color: K.sub, fontWeight: 700 }}>{tx("Runs in this order:")}</span>
+            <span style={css.label}>{tx("Runs in this order:")}</span>
             <span style={{ fontSize: 10, fontWeight: 900, color: K.mute }}>1</span>
             {first ? offs : ons}
             <span style={{ fontSize: 10, fontWeight: 900, color: K.mute }}>2</span>
             {first ? ons : offs}
-            <Chip label={tx("Swap order")} title={tx("Applies to every rule")} onClick={() => { settings.store.stopFirst = !settings.store.stopFirst; emit(); }} />
+            <Chip label={tx("Swap order")} title={tx("Applies to every rule")} onClick={() => put("stopFirst", !settings.store.stopFirst)} />
         </div>
     );
 }
@@ -1833,7 +1823,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
     const togglePerm = (p: string) => set({ perms: rule.perms.includes(p) ? rule.perms.filter(x => x !== p) : [...rule.perms, p] });
     const srcName = srcChoice?.name ?? tx("primary screen");
     const matches = isUser ? previewMatches(rule) : null;
-    const infoLines = infos(rule);
+    const infoLines = pairNotes(a).i;
     const guilds = guildOpts();
     const joinChans = a.joinGuildId ? vocalChannels(a.joinGuildId) : [];
     let n = 1;
@@ -1842,7 +1832,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
         <div>
             <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 7 }}>
                 <Chip label={tx("‹ Rules")} onClick={onBack} />
-                <div style={{ flex: 1 }}><TextField value={rule.name} placeholder={tx("Rule name")} onCommit={v => set({ name: v.slice(0, 40) || tx("Unnamed rule") })} /></div>
+                <div style={css.grow}><TextField value={rule.name} placeholder={tx("Rule name")} onCommit={v => set({ name: v.slice(0, 40) || tx("Unnamed rule") })} /></div>
                 <Toggle value={rule.enabled} onChange={v => set({ enabled: v })} />
                 <Chip label={tx("▶ Run now")} color={K.green} onClick={() => runRule(rule)} />
             </div>
@@ -1854,7 +1844,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
             </div>
 
             <Sec n={n++} title={tx("When")} color={trig.color} hint={tx(trig.desc)}>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                <div style={css.chips}>
                     {TRIGGERS.map(t => (
                         <Chip key={t.id} label={tx(t.label)} color={t.color} active={rule.trigger === t.id} onClick={() => { rule.trigger = t.id; enforceTrigger(rule); commit(); }} />
                     ))}
@@ -1869,7 +1859,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
 
             {isUser && (
                 <Sec n={n++} title={tx("Who")} color={K.amber} hint={tx("A person matches if ANY option fits.")}>
-                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 5 }}>
+                    <div style={css.chipsGap}>
                         <Chip label={tx("Anyone")} color={K.green} active={rule.whoAnyone} onClick={() => set({ whoAnyone: !rule.whoAnyone })} />
                         <Chip label={tx("Server owner")} color={K.amber} active={rule.whoOwner} disabled={rule.whoAnyone} onClick={() => set({ whoOwner: !rule.whoOwner })} />
                         <Chip label={tx("Friends")} color={K.amber} active={rule.whoFriends} disabled={rule.whoAnyone} onClick={() => set({ whoFriends: !rule.whoFriends })} />
@@ -1877,7 +1867,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
                         {rule.trigger === "user_join" && <Chip label={tx("Check people already inside")} color={K.mute} active={rule.scanOnJoin} title={tx("Also evaluates the channel when you join it")} onClick={() => set({ scanOnJoin: !rule.scanOnJoin })} />}
                     </div>
                     <div style={{ fontSize: 10, color: K.mute, marginBottom: 3 }}>{tx("Members with ANY of these permissions (administrators always match)")}</div>
-                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    <div style={css.chips}>
                         {PERMS.map(([id, label]) => <Chip key={id} label={label} color={K.amber} active={rule.perms.includes(id)} disabled={rule.whoAnyone} onClick={() => togglePerm(id)} />)}
                         <Chip label={tx("All staff")} color={K.pink} disabled={rule.whoAnyone} onClick={() => set({ perms: STAFF_PERMS })} />
                         <Chip label={tx("None")} color={K.mute} disabled={rule.whoAnyone} onClick={() => set({ perms: [] })} />
@@ -1892,7 +1882,7 @@ function RuleEditor({ rule, onBack }: { rule: Rule; onBack: () => void; }) {
             )}
 
             <Sec n={n++} title={tx("Only if")} color={K.pink} hint={tx("Optional. The rule is skipped when a condition is not met.")}>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 5 }}>
+                <div style={css.chipsGap}>
                     <Chip label={tx("My camera is on")} color={K.pink} active={rule.requireCamOn} onClick={() => set({ requireCamOn: !rule.requireCamOn })} />
                     <Chip label={tx("I am screensharing")} color={K.pink} active={rule.requireStreaming} onClick={() => set({ requireStreaming: !rule.requireStreaming })} />
                     <Chip label={tx("Once per session")} color={K.pink} active={rule.once} onClick={() => set({ once: !rule.once })} />
@@ -1963,7 +1953,7 @@ function RulesList({ onEdit }: { onEdit: (id: string) => void; }) {
         if (!msg) return;
         setNotice(msg);
         if (nt.current) clearTimeout(nt.current);
-        nt.current = setTimeout(() => setNotice(tx("")), 5000);
+        nt.current = setTimeout(() => setNotice(""), 5000);
     };
     const add = (r: Rule) => { rules.push(r); commit(); onEdit(r.id); };
     const copy = (r: Rule) => { rules.push(normalize({ ...r, id: uid(), name: `${r.name} copy` })); commit(); };
@@ -1987,17 +1977,17 @@ function RulesList({ onEdit }: { onEdit: (id: string) => void; }) {
                 <Chip label={tx("Import & replace")} color={K.amber} onClick={async () => flash(await importBackup("replace"))} />
                 <Chip label={tx("All on")} color={K.green} onClick={() => setAll(true)} />
                 <Chip label={tx("All off")} color={K.red} onClick={() => setAll(false)} />
-                {notice && <span style={{ fontSize: 11, color: K.sub, fontWeight: 700 }}>{notice}</span>}
+                {notice && <span style={css.label}>{notice}</span>}
             </div>
 
             {(presets || rules.length === 0) && (
                 <Sec title={tx("Presets")} color={K.pink} hint={tx("Click to add, then fine-tune.")}>
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
                         {PRESETS.map(p => (
-                            <div key={p.name} role="button" onClick={() => add(p.make())}
+                            <div key={p.name} role="button" onClick={() => add(fromPreset(p))}
                                 style={{ padding: "5px 9px", borderRadius: 7, cursor: "pointer", userSelect: "none", border: `1px solid ${K.soft}`, background: K.card2 }}>
                                 <div style={{ fontSize: 12, fontWeight: 800, color: K.pink }}>+ {tx(p.name)}</div>
-                                <div style={{ fontSize: 10, color: K.mute }}>{tx(p.desc)}</div>
+                                <div style={css.hintText}>{tx(p.desc)}</div>
                             </div>
                         ))}
                     </div>
@@ -2007,25 +1997,26 @@ function RulesList({ onEdit }: { onEdit: (id: string) => void; }) {
             {rules.length > 4 && <div style={{ marginBottom: 6 }}><Field value={q} onChange={setQ} placeholder={tx("Search rules…")} /></div>}
 
             {rules.map((r, i) => {
-                if (q && !`${r.name} ${describe(r)}`.toLowerCase().includes(q.toLowerCase())) return null;
+                const text = describe(r);
+                if (q && !`${r.name} ${text}`.toLowerCase().includes(q.toLowerCase())) return null;
                 const t = TRIGGERS.find(x => x.id === r.trigger)!;
                 const st = showStats ? stats.get(r.id) : undefined;
                 const warns = warnings(r);
                 return (
-                    <div key={r.id} style={{ background: K.card, border: `1px solid ${r.enabled ? K.line : K.soft}`, borderRadius: 9, padding: "7px 10px", marginBottom: 6, opacity: r.enabled ? 1 : 0.6 }}>
+                    <div key={r.id} style={{ background: K.card, border: `1px solid ${r.enabled ? K.line : K.soft}`, borderRadius: 9, padding: "7px 10px", marginBottom: 6, opacity: r.enabled ? 1 : 0.6, contentVisibility: "auto", containIntrinsicSize: "auto 76px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                             <span style={{ fontSize: 13, fontWeight: 800, color: K.text, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.name}</span>
                             <span style={{ fontSize: 10, fontWeight: 800, padding: "1px 7px", borderRadius: 6, color: t.color, border: `1px solid ${t.color}`, background: `${t.color}22` }}>{tx(t.label)}</span>
                             <Toggle value={r.enabled} onChange={v => { r.enabled = v; commit(); }} />
                         </div>
-                        <div style={{ fontSize: 11, color: K.sub, margin: "4px 0", lineHeight: 1.4 }}>{describe(r)}</div>
+                        <div style={{ fontSize: 11, color: K.sub, margin: "4px 0", lineHeight: 1.4 }}>{text}</div>
                         {(st || warns.length > 0) && (
                             <div style={{ fontSize: 10, color: warns.length ? K.amber : K.mute, marginBottom: 4 }}>
                                 {warns.length > 0 ? `⚠ ${warns[0]}${warns.length > 1 ? tx(" (+{n} more)", { n: warns.length - 1 }) : ""}` : ""}
                                 {st ? `${warns.length ? " · " : ""}${tx("Ran {n}× · last {when}", { n: st.n, when: ago(st.t) })}` : ""}
                             </div>
                         )}
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                        <div style={css.chips}>
                             <Chip label={tx("▲")} disabled={i === 0} onClick={() => move(i, -1)} />
                             <Chip label={tx("▼")} disabled={i === rules.length - 1} onClick={() => move(i, 1)} />
                             <Chip label={tx("Edit")} onClick={() => onEdit(r.id)} />
@@ -2041,7 +2032,7 @@ function RulesList({ onEdit }: { onEdit: (id: string) => void; }) {
                     </div>
                 );
             })}
-            {rules.length === 0 && <div style={{ textAlign: "center", color: K.mute, fontSize: 12, padding: "10px 0" }}>{tx("No rules yet. Pick a preset or press + New rule, then test it with Run now.")}</div>}
+            {rules.length === 0 && <div style={css.empty}>{tx("No rules yet. Pick a preset or press + New rule, then test it with Run now.")}</div>}
         </div>
     );
 }
@@ -2076,7 +2067,7 @@ function QuickBar() {
                     {streaming ? " · " + tx(isFakeStreamOn() ? "fake stream" : "screensharing") : ""}
                 </span>
             </div>
-            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={css.bar}>
                 <Tag color={K.pink}>{tx("FAKE")}</Tag>
                 <QChip label={tx("Mute")} color={K.pink} active={eff.selfMute} onClick={() => setFake("selfMute", !eff.selfMute)} />
                 <QChip label={tx("Deafen")} color={K.accent} active={eff.selfDeaf} onClick={() => setFake("selfDeaf", !eff.selfDeaf)} />
@@ -2085,17 +2076,17 @@ function QuickBar() {
                 <QChip label={tx("Ghost")} title={tx("Fake mute + deafen")} color={K.amber} onClick={() => setFakeCombo(true, true, false)} />
                 <QChip label={tx("Reset")} color={K.red} onClick={resetFakes} />
             </div>
-            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={css.bar}>
                 <Tag color={K.cyan}>{tx("REAL")}</Tag>
-                <QChip label={rs.mute ? tx("Muted") : tx("Mute")} color={K.red} active={rs.mute} disabled={!cur} onClick={toggleRealMute} />
-                <QChip label={rs.deaf ? tx("Deafened") : tx("Deafen")} color={K.orange} active={rs.deaf} disabled={!cur} onClick={toggleRealDeaf} />
+                <QChip label={rs.mute ? tx("Muted") : tx("Mute")} color={K.red} active={rs.mute} disabled={!cur} onClick={() => toggleReal("Mute")} />
+                <QChip label={rs.deaf ? tx("Deafened") : tx("Deafen")} color={K.orange} active={rs.deaf} disabled={!cur} onClick={() => toggleReal("Deaf")} />
                 <QChip label={tx("Cam on")} color={K.green} disabled={!cur || rs.cam} onClick={() => setCamera(true)} />
                 <QChip label={tx("Cam off")} color={K.amber} disabled={!cur || !rs.cam} onClick={() => setCamera(false)} />
                 <QChip label={tx("▶ Share")} color={K.cyan} disabled={!cur || streaming} title={tx("Starts a screenshare of the source chosen in Settings")} onClick={startRealStream} />
                 <QChip label={tx("■ Stop share")} color={K.red} disabled={!streaming} onClick={stopAnyStream} />
                 <QChip label={tx("Leave")} color={K.pink} disabled={!cur} onClick={() => { disconnectVoice(); emit(); }} />
             </div>
-            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={css.bar}>
                 <Tag color={K.orange}>{tx("SHIELD")}</Tag>
                 <QChip label={tx("Hide camera")} color={K.blue} active={crashed} title={tx("Shows a frozen frame instead of your camera (Settings, Camera shield)")} onClick={() => crashCamera(!crashed)} />
                 <QChip label={tx("Safe camera")} color={K.green} active={previousDevice !== null} title={tx("Swaps to your safe camera, click again to restore")} onClick={toggleSafeCamera} />
@@ -2110,7 +2101,7 @@ function QuickBar() {
                     </>
                     : <>
                         <span style={{ fontSize: 11, color: K.mute }}>{tx("Stop all rules for")}</span>
-                        <NumField value={mins} min={1} max={10080} width={54} onCommit={v => { settings.store.pauseMinutes = v; emit(); }} />
+                        <NumField value={mins} min={1} max={10080} width={54} onCommit={v => put("pauseMinutes", v)} />
                         <span style={{ fontSize: 11, color: K.mute }}>{tx("min")}</span>
                         <QChip label={tx("Pause")} color={K.amber} onClick={() => pauseFor(mins)} />
                     </>}
@@ -2167,22 +2158,22 @@ function SettingsTab() {
     const [confirmReset, setConfirmReset] = React.useState(false);
     const [notice, setNotice] = React.useState("");
     React.useEffect(() => { if (!sourceList.length) void loadSources(); }, []);
-    const srcOpts = [opt("", tx("Primary screen (automatic)")), ...sourceList.map(x => opt(x.id, `${tx(x.type === "screen" ? "Screen" : "Window")}: ${x.name}`))];
+    const srcOpts = [opt("", tx("Primary screen (automatic)")), ...sourceList.map(x => opt(x.id, `${tx(x.id.startsWith("screen") ? "Screen" : "Window")}: ${x.name}`))];
     if (srcChoice && !sourceList.some(x => x.id === srcChoice!.id)) srcOpts.push(opt(srcChoice.id, srcChoice.name));
     const devs = camDevices();
     return (
         <div>
             <Sec title={tx("Language")} color={K.accent}>
                 <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                    <Chip label={tx("System (Discord language)")} active={settings.store.language === "system"} onClick={() => { settings.store.language = "system"; resolveSystemLang(); emit(); }} />
-                    {LANGS.map(([id, name]) => <Chip key={id} label={name} active={settings.store.language === id} onClick={() => { settings.store.language = id; emit(); }} />)}
+                    <Chip label={tx("System (Discord language)")} active={settings.store.language === "system"} onClick={() => { put("language", "system"); }} />
+                    {LANGS.map(([id, name]) => <Chip key={id} label={name} active={settings.store.language === id} onClick={() => put("language", id)} />)}
                 </div>
             </Sec>
             {SETTING_GROUPS.map(g => (
                 <Sec key={g.title} title={tx(g.title)} color={g.color}>
                     {g.rows.map(s => (
                         <Row key={s.key} label={tx(s.label)} hint={tx(s.hint)}>
-                            <Toggle value={settings.store[s.key]} onChange={v => { settings.store[s.key] = v; emit(); }} />
+                            <SetToggle k={s.key} />
                         </Row>
                     ))}
                 </Sec>
@@ -2195,34 +2186,34 @@ function SettingsTab() {
             </Sec>
             <Sec title={tx("Camera shield")} color={K.pink} hint={tx("Hide your camera: shows a frozen frame instead of live video.")}>
                 <Row label={tx("Camera hooking (advanced)")} hint={tx("Needed to hide the camera. Applies the next time your camera starts. Off means zero overhead.")}>
-                    <Toggle value={!!settings.store.cameraHook} onChange={v => { settings.store.cameraHook = v; emit(); }} />
+                    <SetToggle k="cameraHook" />
                 </Row>
                 <Cell label={tx("Safe camera")}>
-                    <Dropdown width={320} value={settings.store.safeCamera} options={[opt("", tx("Automatic (a camera named virtual)")), ...devs.map(d => opt(String(d.name), String(d.name)))]} onChange={v => { settings.store.safeCamera = v; emit(); }} />
+                    <Dropdown width={320} value={settings.store.safeCamera} options={[opt("", tx("Automatic (a camera named virtual)")), ...devs.map(d => opt(String(d.name), String(d.name)))]} onChange={v => put("safeCamera", v)} />
                 </Cell>
                 <Row label={tx("Safe camera fallback")} hint={tx("If the camera cannot be hooked, Hide swaps to the safe camera.")}>
-                    <Toggle value={!!settings.store.cameraFallback} onChange={v => { settings.store.cameraFallback = v; emit(); }} />
+                    <SetToggle k="cameraFallback" />
                 </Row>
-                <Row label={tx("Release crash when the camera changes")} hint={tx("Turning the camera on or off, or changing channel, ends the hide.")}>
-                    <Toggle value={!!settings.store.autoReleaseCrash} onChange={v => { settings.store.autoReleaseCrash = v; emit(); }} />
+                <Row label={tx("Show camera again when the camera changes")} hint={tx("Turning the camera on or off, or changing channel, ends the hide.")}>
+                    <SetToggle k="autoReleaseCrash" />
                 </Row>
             </Sec>
             <Sec title={tx("Panic profile")} color={K.red} hint={tx("What the Panic chip, toolbox entry and the rule action do.")}>
                 <Cell label={tx("Camera")}>
-                    {([["none", "Leave it"], ["off", "Turn off"], ["hide", "Hide it"]] as [string, string][]).map(([id, label]) => <Chip key={id} label={tx(label)} color={K.red} active={settings.store.panicCamera === id} onClick={() => { settings.store.panicCamera = id; emit(); }} />)}
+                    {([["none", "Leave it"], ["off", "Turn off"], ["hide", "Hide it"]] as [string, string][]).map(([id, label]) => <Chip key={id} label={tx(label)} color={K.red} active={settings.store.panicCamera === id} onClick={() => put("panicCamera", id)} />)}
                 </Cell>
-                <Row label={tx("Stop the screenshare")}><Toggle value={!!settings.store.panicShare} onChange={v => { settings.store.panicShare = v; emit(); }} /></Row>
-                <Row label={tx("Mute the microphone")}><Toggle value={!!settings.store.panicMute} onChange={v => { settings.store.panicMute = v; emit(); }} /></Row>
-                <Row label={tx("Deafen the headset")}><Toggle value={!!settings.store.panicDeafen} onChange={v => { settings.store.panicDeafen = v; emit(); }} /></Row>
-                <Row label={tx("Leave the voice channel")}><Toggle value={!!settings.store.panicLeave} onChange={v => { settings.store.panicLeave = v; emit(); }} /></Row>
+                <Row label={tx("Stop the screenshare")}><SetToggle k="panicShare" /></Row>
+                <Row label={tx("Mute the microphone")}><SetToggle k="panicMute" /></Row>
+                <Row label={tx("Deafen the headset")}><SetToggle k="panicDeafen" /></Row>
+                <Row label={tx("Leave the voice channel")}><SetToggle k="panicLeave" /></Row>
                 <div style={{ fontSize: 11, color: K.sub, marginTop: 4 }}>{tx("Panic runs: {what}", { what: panicSummary() })}</div>
             </Sec>
             <Sec title={tx("Backup")} color={K.green} hint={tx("JSON file with every rule and setting.")}>
-                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                <div style={css.bar}>
                     <Chip label={tx("Export")} onClick={() => { exportBackup(); setNotice(tx("Backup downloaded")); }} />
                     <Chip label={tx("Import")} onClick={async () => { const m = await importBackup("add"); if (m) setNotice(m); }} />
                     <Chip label={tx("Import & replace")} color={K.amber} onClick={async () => { const m = await importBackup("replace"); if (m) setNotice(m); }} />
-                    {notice && <span style={{ fontSize: 11, color: K.sub, fontWeight: 700 }}>{notice}</span>}
+                    {notice && <span style={css.label}>{notice}</span>}
                 </div>
             </Sec>
             <Sec title={tx("Reset all data")} color={K.red} hint={tx("Deletes every rule and the saved screenshare source.")}>
@@ -2245,7 +2236,7 @@ const HELP: [string, string][] = [
     ["Real screenshare", "Start shares your primary screen automatically, or the screen or window you choose in Settings. Stop ends the active stream. No manual sharing needed first."],
     ["Pause", "Pause stops all rules for the minutes you choose, then resumes by itself. Pause while Invisible is optional and off by default."],
     ["IDs", "Paste one or many IDs, then Enter. Click an ID to edit it. Names are resolved automatically."],
-    ["Order of actions", "A rule runs every Off, Stop, Unmute, Undeafen, Camera off, Release and Panic first, then every On, Start, Mute, Deafen, Crash, Camera on and Join. Example: real screenshare Stop plus fake stream On stops the real one, then starts the fake one. Swap the order from the rule or from Settings."],
+    ["Order of actions", "A rule runs every Off, Stop, Unmute, Undeafen, Camera off, Show and Panic first, then every On, Start, Mute, Deafen, Hide, Camera on and Join. Example: real screenshare Stop plus fake stream On stops the real one, then starts the fake one. Swap the order from the rule or from Settings."],
     ["Camera shield", "Hide camera shows a frozen frame instead of your camera, Safe camera swaps to another camera. Camera hooking is off by default and only needed to hide the camera."],
     ["Panic profile", "Panic runs the actions you chose in Settings in one click. Use it from the Shield row, the toolbox, or as a rule action, for example when staff joins."],
     ["Toasts", "Show toast on a rule always shows when that rule runs. The global Toasts setting only controls toasts for buttons and toolbox actions. Errors always show."],
@@ -2309,19 +2300,19 @@ const KB_MODES: [KbMode, string, string][] = [
     ["off", "Deactivate only", "The key always turns it off."],
 ];
 
-const KB_PRESETS: { name: string; action: KbAction; mode: KbMode; }[] = [
-    { name: "Toggle automation", action: "automation", mode: "toggle" },
-    { name: "Pause automation", action: "pause", mode: "toggle" },
-    { name: "Panic", action: "panic", mode: "toggle" },
-    { name: "Fake mute", action: "fakeMute", mode: "toggle" },
-    { name: "Fake deafen", action: "fakeDeafen", mode: "toggle" },
-    { name: "Fake camera", action: "fakeCamera", mode: "toggle" },
-    { name: "Ghost", action: "ghost", mode: "toggle" },
-    { name: "Real mute", action: "mute", mode: "toggle" },
-    { name: "Real deafen", action: "deafen", mode: "toggle" },
-    { name: "Screenshare", action: "share", mode: "toggle" },
-    { name: "Reset fakes", action: "resetFakes", mode: "toggle" },
-    { name: "Open Voice Suite", action: "open", mode: "toggle" },
+const KB_PRESETS: [string, KbAction][] = [
+    ["Toggle automation", "automation"],
+    ["Pause automation", "pause"],
+    ["Panic", "panic"],
+    ["Fake mute", "fakeMute"],
+    ["Fake deafen", "fakeDeafen"],
+    ["Fake camera", "fakeCamera"],
+    ["Ghost", "ghost"],
+    ["Real mute", "mute"],
+    ["Real deafen", "deafen"],
+    ["Screenshare", "share"],
+    ["Reset fakes", "resetFakes"],
+    ["Open Voice Suite", "open"],
 ];
 
 let keybinds: Keybind[] = [];
@@ -2382,6 +2373,7 @@ async function syncKeybinds() {
             }
         } catch { }
     }
+    if (!pluginActive || recordingId) return;
     for (const acc of wanted) if (hasNative(acc)) status[acc] = "owned";
     kbStatus = status;
     emit();
@@ -2389,7 +2381,7 @@ async function syncKeybinds() {
 
 function scheduleKbSync() {
     if (kbSyncTimer) clearTimeout(kbSyncTimer);
-    kbSyncTimer = setTimeout(() => { kbSyncTimer = null; if (pluginActive) void syncKeybinds(); }, 200);
+    kbSyncTimer = setTimeout(() => { kbSyncTimer = null; if (!recordingId) void syncKeybinds(); }, 200);
 }
 
 function commitKb() {
@@ -2473,8 +2465,8 @@ function execKeybind(k: Keybind) {
             break;
         }
         case "resetFakes": resetFakes(); break;
-        case "mute": setRealMute(decide(realState().mute, k.mode)); emit(); break;
-        case "deafen": setRealDeaf(decide(realState().deaf, k.mode)); emit(); break;
+        case "mute": setReal("Mute", decide(realState().mute, k.mode)); emit(); break;
+        case "deafen": setReal("Deaf", decide(realState().deaf, k.mode)); emit(); break;
         case "camera": setCamera(decide(realState().cam, k.mode)); break;
         case "share": {
             const on = hasActiveStream();
@@ -2521,14 +2513,15 @@ function handleKeybind(accel: string) {
 
 function KeybindsTab() {
     const [confirmId, setConfirmId] = React.useState<string | null>(null);
+    React.useEffect(() => () => stopRecording(true), []);
     const nat = nativeKb();
     const counts = new Map<string, number>();
     for (const k of keybinds) if (k.enabled && k.accel) counts.set(k.accel, (counts.get(k.accel) ?? 0) + 1);
     const ruleOpts = rules.map(r => opt(r.id, r.name));
     const master = !!settings.store.keybindsEnabled;
 
-    const add = (name: string, action: KbAction, mode: KbMode) => {
-        keybinds.push({ id: uid(), name: tx(name), enabled: false, accel: "", action, mode, ruleId: "" });
+    const add = (name: string, action: KbAction) => {
+        keybinds.push({ id: uid(), name: tx(name), enabled: false, accel: "", action, mode: "toggle", ruleId: "" });
         commitKb();
     };
 
@@ -2543,13 +2536,13 @@ function KeybindsTab() {
             </Sec>
 
             <Sec title={tx("Quick add")} color={K.pink} hint={tx("Adds a disabled keybind. Record its key, then turn it on.")}>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                    {KB_PRESETS.map(p => <Chip key={p.name} label={tx(p.name)} color={K.pink} onClick={() => add(p.name, p.action, p.mode)} />)}
-                    <Chip label={tx("+ Rule keybind")} color={K.green} onClick={() => add("Rule", "ruleToggle", "toggle")} />
+                <div style={css.chips}>
+                    {KB_PRESETS.map(([name, action]) => <Chip key={name} label={tx(name)} color={K.pink} onClick={() => add(name, action)} />)}
+                    <Chip label={tx("+ Rule keybind")} color={K.green} onClick={() => add("Rule", "ruleToggle")} />
                 </div>
             </Sec>
 
-            {keybinds.length === 0 && <div style={{ textAlign: "center", color: K.mute, fontSize: 12, padding: "10px 0" }}>{tx("No keybinds yet. Use Quick add above.")}</div>}
+            {keybinds.length === 0 && <div style={css.empty}>{tx("No keybinds yet. Use Quick add above.")}</div>}
 
             {keybinds.map(k => {
                 const act = KB_ACTIONS.find(a => a[0] === k.action) ?? KB_ACTIONS[0];
@@ -2569,7 +2562,7 @@ function KeybindsTab() {
                 return (
                     <div key={k.id} style={{ background: K.card, border: `1px solid ${k.enabled ? K.line : K.soft}`, borderRadius: 9, padding: "8px 10px", marginBottom: 6, opacity: k.enabled ? 1 : 0.75 }}>
                         <div style={{ display: "flex", gap: 7, alignItems: "center", marginBottom: 6 }}>
-                            <div style={{ flex: 1 }}><TextField value={k.name} placeholder={tx("Keybind name")} onCommit={v => { k.name = v.slice(0, 40) || tx("Keybind"); commitKb(); }} /></div>
+                            <div style={css.grow}><TextField value={k.name} placeholder={tx("Keybind name")} onCommit={v => { k.name = v.slice(0, 40) || tx("Keybind"); commitKb(); }} /></div>
                             <Toggle value={k.enabled} onChange={v => { k.enabled = v; commitKb(); }} />
                         </div>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "flex-start", marginBottom: 6 }}>
@@ -2584,7 +2577,7 @@ function KeybindsTab() {
                                 <div style={{ fontSize: 10, color: K.mute, marginTop: 3 }}>{tx(KB_MODES.find(m => m[0] === k.mode)![2])}</div>
                             </div>
                         )}
-                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                        <div style={css.bar}>
                             <span style={{ fontFamily: "monospace", fontSize: 12, fontWeight: 800, color: rec ? K.amber : K.text, background: K.input, border: `1px solid ${rec ? K.amber : K.line}`, borderRadius: 6, padding: "3px 9px", minWidth: 70, textAlign: "center" }}>
                                 {rec ? tx("Press keys… (Esc to cancel)") : k.accel || "-"}
                             </span>
@@ -2592,7 +2585,7 @@ function KeybindsTab() {
                             <Chip label={tx("Clear key")} color={K.mute} disabled={!k.accel} onClick={() => { k.accel = ""; commitKb(); }} />
                             <span style={{ fontSize: 11, color, fontWeight: 700 }}>{state}</span>
                             {dup > 1 && <span style={{ fontSize: 11, color: K.amber }}>⚠ {tx("Same key used by {n} keybinds", { n: dup })}</span>}
-                            <div style={{ flex: 1 }} />
+                            <div style={css.grow} />
                             {confirmId === k.id
                                 ? <>
                                     <Chip label={tx("Confirm delete")} color={K.red} active onClick={() => { keybinds = keybinds.filter(x => x.id !== k.id); setConfirmId(null); commitKb(); }} />
@@ -2607,13 +2600,15 @@ function KeybindsTab() {
     );
 }
 
-function SuiteModal({ modalProps }: { modalProps: ModalProps; }) {
+function SuiteModal({ modalProps }: { modalProps: RenderModalProps; }) {
     const forceUpdate = useForceUpdater();
     const [tab, setTab] = React.useState<TabId>("rules");
     const [editId, setEditId] = React.useState<string | null>(null);
 
     React.useEffect(() => subscribe(forceUpdate), []);
 
+    const list = React.useMemo(() => <RulesList onEdit={setEditId} />, [rev]);
+    const help = React.useMemo(() => <HelpTab />, [rev]);
     const st = autoState();
     const editing = editId ? rules.find(r => r.id === editId) ?? null : null;
     const tabs: [TabId, string, string][] = [["rules", "Rules", K.green], ["keybinds", "Keybinds", K.amber]];
@@ -2642,11 +2637,11 @@ function SuiteModal({ modalProps }: { modalProps: ModalProps; }) {
                 </div>
                 {cur === "rules" && (editing
                     ? <RuleEditor rule={editing} onBack={() => setEditId(null)} />
-                    : <RulesList onEdit={setEditId} />)}
+                    : list)}
                 {cur === "keybinds" && <KeybindsTab />}
                 {cur === "activity" && <ActivityTab />}
                 {cur === "settings" && <SettingsTab />}
-                {cur === "help" && <HelpTab />}
+                {cur === "help" && help}
             </ModalContent>
             <ModalFooter>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, width: "100%" }}>
@@ -2676,9 +2671,7 @@ export default definePlugin({
     },
 
     toolboxActions: {
-        "Open Voice Suite"() {
-            openSuite();
-        },
+        "Open Voice Suite": openSuite
     },
 
     flux: {
@@ -2693,12 +2686,11 @@ export default definePlugin({
             onStream("stream_stop", streamKey);
         },
         I18N_LOAD_SUCCESS() {
-            resolveSystemLang();
+            loadLang();
+            rev++;
             emit();
         },
-        CONNECTION_OPEN() {
-            ensureHook();
-        },
+        CONNECTION_OPEN: ensureHook,
         MEDIA_ENGINE_SET_VIDEO_ENABLED: onVideoToggle,
         VOICE_CHANNEL_SELECT: onVideoToggle,
         SELF_PRESENCE_STORE_UPDATE() {
@@ -2706,16 +2698,12 @@ export default definePlugin({
         }
     },
 
-    onKeybind(accel: string) {
-        handleKeybind(accel);
-    },
+    onKeybind: handleKeybind,
 
     modifyVoiceState(e: any) {
         patchSeen = true;
         hookWarn = false;
-        for (const key of StateKeys) {
-            e[key] = fake[key] || e[key];
-        }
+        for (const key of FAKE_KEYS) e[key] = fake[key] || e[key];
         return e;
     },
 
@@ -2734,16 +2722,18 @@ export default definePlugin({
 
     async start() {
         pluginActive = true;
-        resolveSystemLang();
-        const stored = (await DataStore.get<any[]>(STORE_KEY)) ?? (await DataStore.get<any[]>(OLD_STORE));
+        const mine = ++session;
+        loadLang();
+        const [now, old, kbStored, src, oldSrc, f] = await DataStore.getMany<any>([STORE_KEY, OLD_STORE, KB_KEY, SRC_KEY, OLD_SRC, FAKE_KEY]);
+        if (mine !== session) return;
+        loaded = true;
+        const stored = now ?? old;
         rules = Array.isArray(stored) ? stored.map(normalize) : [];
-        const kbStored = await DataStore.get<any[]>(KB_KEY);
         keybinds = Array.isArray(kbStored) ? kbStored.map(normalizeKb) : [];
         rebuildAccelMap();
-        const rawSrc: any = (await DataStore.get(SRC_KEY)) ?? (await DataStore.get(OLD_SRC)) ?? null;
+        const rawSrc = src ?? oldSrc;
         const sid = rawSrc?.id ?? rawSrc?.desktopSettings?.sourceId;
-        srcChoice = sid ? { id: String(sid), name: String(rawSrc?.name ?? rawSrc?.desktopSettings?.sourceName ?? sid) } : null;
-        if (!pluginActive) return;
+        srcChoice = sid ? { id: String(sid), name: String(rawSrc.name ?? rawSrc.desktopSettings?.sourceName ?? sid) } : null;
         // Migration: rimuove vecchia impostazione crashMode se presente
         if ((settings.store as any).crashMode) delete (settings.store as any).crashMode;
         // Migration: panicCamera "crash" -> "hide"
@@ -2752,17 +2742,13 @@ export default definePlugin({
         patchSeen = false;
         hookWarn = false;
         ensureHook();
-        wrapExternals();
         if (settings.store.keybindsEnabled) scheduleKbSync();
         if (settings.store.cameraHook) installCapture();
-        if (settings.store.keepFakes) {
-            const f: any = await DataStore.get(FAKE_KEY);
-            if (f && pluginActive) { fake._selfMute = !!f.m; fake.selfDeaf = !!f.d; fake.selfVideo = !!f.v; }
-        }
+        if (settings.store.keepFakes && f) { fake.selfMute = !!f.m; fake.selfDeaf = !!f.d; fake.selfVideo = !!f.v; }
         trackedChannel = SelectedChannelStore.getVoiceChannelId() ?? null;
         joinPending = false;
-        try { Vencord.Api.UserArea.removeUserAreaButton("voice-suite"); } catch { }
-        Vencord.Api.UserArea.addUserAreaButton("voice-suite", () => <SuiteUserAreaButton />);
+        addUserAreaButton(USER_BUTTON, SuiteUserAreaButton);
+        emit();
         delayed(() => {
             if (!isActive()) return;
             const me = UserStore.getCurrentUser()?.id;
@@ -2773,31 +2759,30 @@ export default definePlugin({
 
     stop() {
         pluginActive = false;
+        session++;
         pausedUntil = 0;
         pauseTimer = null;
         for (const t of timers) clearTimeout(t);
         timers.clear();
-        flush();
+        if (loaded) flush();
+        loaded = false;
         unhook();
         unwrapExternals();
         stopKeybinds();
         uninstallCapture();
         if (previousDevice !== null) restoreCamera();
         crashed = false;
-        if (fakeSaveTimer) { clearTimeout(fakeSaveTimer); fakeSaveTimer = null; }
+        if (fakeSaveTimer) saveFakes();
         conflictCache = null;
         if (modalKey) { try { closeModal(modalKey); } catch { } modalKey = null; }
-        try { Vencord.Api.UserArea.removeUserAreaButton("voice-suite"); } catch { }
+        removeUserAreaButton(USER_BUTTON);
         if (isFakeStreamOn()) {
             isFakeStreamActive = false;
             sendFakeStreamState();
         }
         isFakeStreamActive = false;
-        fake.selfMute = false;
-        fake.selfDeaf = false;
-        fake.selfVideo = false;
+        fake.selfMute = fake.selfDeaf = fake.selfVideo = false;
         emitNow();
-        listeners.clear();
         rules = [];
         compiled = [];
         lastRun.clear();
@@ -2809,5 +2794,7 @@ export default definePlugin({
         trackedChannel = null;
         joinPending = false;
         guildCache = null;
+        lang = "en";
+        dict = {};
     },
 });

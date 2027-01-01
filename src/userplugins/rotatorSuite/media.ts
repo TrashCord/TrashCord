@@ -7,11 +7,11 @@
 import { DataStore } from "@api/index";
 import { RestAPI, showToast } from "@webpack/common";
 import { arHasNitro, bcrNitroBlocked, netTouch } from "./engine";
-import { settings } from "./settings";
+import { log, settings } from "./settings";
 import type { ArStoreData, AvatarEntry, BcrCycleMode, BcrStoreData, CropParams } from "./shared";
-import { AR_CIRC_D, AR_DEFAULT_S, AR_EXP_S, AR_GIF_CROP, AR_GIF_MAX_FRAMES, AR_GIF_S, AR_SK, BCR_DEFAULT_S, BCR_SK, S, bcrBuildBatch, bcrHexToHsv, bcrHslToHex, bcrIsValidHex, bcrRandomHex, bcrSfShuffle, emit, emitNow } from "./shared";
+import { AR_CIRC_D, AR_DEFAULT_S, AR_EXP_S, AR_GIF_MAX_FRAMES, AR_GIF_S, AR_SK, BCR_DEFAULT_S, BCR_SK, S, bcrBuildBatch, bcrHexToHsv, bcrHslToHex, bcrIsValidHex, bcrRandomHex, bcrSfShuffle, emit, emitNow, halted } from "./shared";
 
-export const arSaveMeta = (): Promise<void> => DataStore.set(AR_SK + "_meta", { seqIndex: S.arSeqIndex, shuffleQueue: S.arShuffleQueue });
+const arSaveMeta = (): Promise<void> => DataStore.set(AR_SK + "_meta", { seqIndex: S.arSeqIndex, shuffleQueue: S.arShuffleQueue });
 const AR_IDX = "AvatarRotator_v7";
 const arDataKey = (id: string) => `${AR_IDX}:${id}`;
 const arHeader = (d: string) => d.match(/^data:[^,]*,/)?.[0] ?? "data:image/png;base64,";
@@ -20,13 +20,12 @@ export async function arFullData(e: AvatarEntry): Promise<string> {
     if (!e.stored) return e.data;
     return (await DataStore.get(arDataKey(e.id))) ?? e.data;
 }
-async function arSaveExec(): Promise<void> {
-    const list = S.arAvatars;
+async function arSaveExec(list: AvatarEntry[]): Promise<void> {
     for (const e of list) {
         if (e.stored) continue;
         const full = e.data;
         await DataStore.set(arDataKey(e.id), full);
-        if (settings.store.enableLogs) console.log(`[RS/Avatar] stored ${e.id} (${Math.round(full.length / 1024)} KB base64)`);
+        log("log", `[RS/Avatar] stored ${e.id} (${Math.round(full.length / 1024)} KB base64)`);
         if (!e.previewData) { try { e.previewData = await arGenPreview(full, e.cropParams); } catch { /* resta in RAM, riprova al prossimo salvataggio */ continue; } }
         e.data = arHeader(full); e.stored = true;
     }
@@ -40,13 +39,14 @@ async function arSaveExec(): Promise<void> {
 }
 export const arSaveData = (): Promise<void> => {
     emit(); void arSaveMeta();
-    const run = arSaveChain.then(arSaveExec);
+    const list = S.arAvatars;
+    const run = arSaveChain.then(() => arSaveExec(list));
     arSaveChain = run.catch(() => {});
     return run;
 };
 export async function arLoad(): Promise<void> {
-    const idx: any = await DataStore.get(AR_IDX);
-    const meta: any = await DataStore.get(AR_SK + "_meta");
+    const [idx, meta]: any[] = await Promise.all([DataStore.get(AR_IDX), DataStore.get(AR_SK + "_meta")]);
+    if (!S.pluginActive) return;
     if (idx) {
         S.arAvatars = (idx.avatars ?? []).map((a: AvatarEntry) => ({ ...a, stored: true }));
         S.arSeqIndex = meta?.seqIndex ?? idx.seqIndex ?? 0;
@@ -54,11 +54,12 @@ export async function arLoad(): Promise<void> {
         return;
     }
     const old: ArStoreData = (await DataStore.get(AR_SK)) ?? { avatars: [], seqIndex: 0, shuffleQueue: [] };
+    if (!S.pluginActive) return;
     S.arAvatars = old.avatars ?? [];
     S.arSeqIndex = meta?.seqIndex ?? old.seqIndex ?? 0;
     S.arShuffleQueue = meta?.shuffleQueue ?? old.shuffleQueue ?? [];
     if (S.arAvatars.length) {
-        if (settings.store.enableLogs) console.log(`[RS/Avatar] migrating ${S.arAvatars.length} avatar(s) to one-key-per-image storage`);
+        log("log", `[RS/Avatar] migrating ${S.arAvatars.length} avatar(s) to one-key-per-image storage`);
         await arSaveData();
     }
 }
@@ -66,11 +67,7 @@ export function arGetExcluded(): string[] {
     return settings.store.avatarExcludedExtensions.split(",").map((s: string) => s.trim().toLowerCase()).filter(Boolean);
 }
 export function arSetExcluded(arr: string[]) { settings.store.avatarExcludedExtensions = arr.join(","); }
-export function arSfShuffle(len: number): number[] {
-    const a = Array.from({ length: len }, (_, i) => i);
-    for (let i = len - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
-    return a;
-}
+export const arSfShuffle = (len: number) => bcrSfShuffle(Array.from({ length: len }, (_, i) => i));
 export function arToast(msg: string, type: "default" | "success" | "critical" | "failure" | "message" = "success") {
     if (!settings.store.avatarShowToast) return;
     showToast({ text: msg, variant: type === "failure" ? "critical" : type === "message" ? "default" : type });
@@ -81,7 +78,7 @@ export function arGetExt(data: string): string {
     return m[1].toLowerCase() === "jpeg" ? "jpg" : m[1].toLowerCase();
 }
 export function arIsGif(data: string) { return /^data:image\/gif;/i.test(data); }
-export function arStampGifFast(data: string): string | null {
+function arStampGifFast(data: string): string | null {
     const comma = data.indexOf(",");
     if (comma < 0) return null;
     const b64 = data.slice(comma + 1);
@@ -93,18 +90,19 @@ export function arStampGifFast(data: string): string | null {
     const ext = "\x21\xFE" + String.fromCharCode(stamp.length) + stamp + "\x00";
     return "data:image/gif;base64," + b64.slice(0, cut) + btoa(tail.slice(0, -1) + ext + "\x3B");
 }
-export function arStampGif(data: string): string {
+export function arBytes(data: string): Uint8Array<ArrayBuffer> {
+    const raw = atob(data.slice(data.indexOf(",") + 1));
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+}
+function arStampGif(data: string): string {
     const fast = arStampGifFast(data);
     if (fast) return fast;
     try {
-        const b64 = data.split(",")[1];
-        if (!b64) return data;
-        const raw = atob(b64);
-        const n = raw.length;
-        const src = new Uint8Array(n);
-        for (let i = 0; i < n; i++) src[i] = raw.charCodeAt(i);
+        const src = arBytes(data);
         if (src[0] !== 0x47 || src[1] !== 0x49 || src[2] !== 0x46) return data;
-        let tp = n - 1;
+        let tp = src.length - 1;
         while (tp > 6 && src[tp] !== 0x3B) tp--;
         if (tp <= 6) return data;
         const stamp = new TextEncoder().encode(Date.now().toString(36));
@@ -133,75 +131,43 @@ export function arFmtPreset(s: number) {
     return `${s}s`;
 }
 export function arUid() { return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
-export function arReorderArr<T>(arr: T[], from: number, to: number): T[] { const r = [...arr]; const [x] = r.splice(from, 1); r.splice(to, 0, x); return r; }
 export async function arBlobToDataUrl(blob: Blob): Promise<string> {
     return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(blob); });
 }
-export async function arPrepareForDiscord(data: string): Promise<string> {
-    const ext = arGetExt(data);
-    if (ext === "gif") return data;
-    const okExts = ["png", "jpg", "jpeg", "webp"];
-    const bytes = (data.split(",")[1]?.length ?? 0) * 0.75;
-    if (okExts.includes(ext) && bytes < 8_000_000) return data;
-    return new Promise<string>((res, rej) => {
-        const img = new Image();
-        img.onload = () => {
-            let w = img.naturalWidth, h = img.naturalHeight;
-            const MAX = 1024;
-            if (w > MAX || h > MAX) { const s = MAX / Math.max(w, h); w = Math.round(w * s); h = Math.round(h * s); }
-            const c = document.createElement("canvas"); c.width = w; c.height = h;
-            c.getContext("2d")!.drawImage(img, 0, 0, w, h);
-            res(c.toDataURL("image/png"));
-        };
-        img.onerror = rej; img.src = data;
-    });
+const loadImg = (src: string) => new Promise<HTMLImageElement>((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img); img.onerror = rej; img.src = src;
+});
+function newCtx(w: number, h: number, opts?: CanvasRenderingContext2DSettings) {
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    return c.getContext("2d", opts)!;
 }
-export async function arGifFirstFramePng(data: string, cropParams?: CropParams): Promise<string> {
-    const S = AR_EXP_S;
-    return new Promise<string>((res, rej) => {
-        const img = new Image();
-        img.onload = () => {
-            const c = document.createElement("canvas"); c.width = S; c.height = S;
-            const ctx = c.getContext("2d")!;
-            if (cropParams) {
-                const ratio = S / AR_CIRC_D;
-                ctx.save();
-                ctx.translate(S / 2 + cropParams.ox * ratio, S / 2 + cropParams.oy * ratio);
-                ctx.rotate(cropParams.rot * Math.PI / 180);
-                ctx.scale(cropParams.zoom * ratio, cropParams.zoom * ratio);
-                ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-                ctx.restore();
-            } else {
-                ctx.drawImage(img, 0, 0, S, S);
-            }
-            res(c.toDataURL("image/png"));
-        };
-        img.onerror = rej;
-        img.src = data;
-    });
+function drawCrop(ctx: CanvasRenderingContext2D, size: number, img: CanvasImageSource, w: number, h: number, cp: CropParams) {
+    const ratio = size / AR_CIRC_D;
+    ctx.save();
+    ctx.translate(size / 2 + cp.ox * ratio, size / 2 + cp.oy * ratio);
+    ctx.rotate(cp.rot * Math.PI / 180);
+    ctx.scale(cp.zoom * ratio, cp.zoom * ratio);
+    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    ctx.restore();
 }
-export async function arGenPreview(data: string, cropParams?: CropParams): Promise<string> {
-    const S = 76;
-    return new Promise<string>((res) => {
-        const img = new Image();
-        img.onload = () => {
-            const c = document.createElement("canvas"); c.width = S; c.height = S;
-            const ctx = c.getContext("2d")!;
-            if (cropParams) {
-                const ratio = S / AR_CIRC_D;
-                ctx.save();
-                ctx.translate(S / 2 + cropParams.ox * ratio, S / 2 + cropParams.oy * ratio);
-                ctx.rotate(cropParams.rot * Math.PI / 180);
-                ctx.scale(cropParams.zoom * ratio, cropParams.zoom * ratio);
-                ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-                ctx.restore();
-            } else { ctx.drawImage(img, 0, 0, S, S); }
-            res(c.toDataURL("image/png"));
-        };
-        img.onerror = () => res(data);
-        img.src = data;
-    });
+async function arPrepareForDiscord(data: string): Promise<string> {
+    const bytes = (data.length - data.indexOf(",") - 1) * 0.75;
+    if (["png", "jpg", "webp"].includes(arGetExt(data)) && bytes < 8_000_000) return data;
+    const img = await loadImg(data);
+    const s = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.round(img.naturalWidth * s), h = Math.round(img.naturalHeight * s);
+    const ctx = newCtx(w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return ctx.canvas.toDataURL("image/png");
 }
+export async function arRenderCrop(data: string, cp?: CropParams, size = AR_EXP_S): Promise<string> {
+    const img = await loadImg(data), ctx = newCtx(size, size);
+    if (cp) drawCrop(ctx, size, img, img.naturalWidth, img.naturalHeight, cp);
+    else ctx.drawImage(img, 0, 0, size, size);
+    return ctx.canvas.toDataURL("image/png");
+}
+export const arGenPreview = (data: string, cp?: CropParams) => arRenderCrop(data, cp, 76).catch(() => data);
 export function arHasCrop(cp: CropParams | undefined): boolean {
     if (!cp) return false;
     return cp.ox !== 0 || cp.oy !== 0 || cp.rot !== 0;
@@ -211,7 +177,7 @@ export async function arApplyAvatar(entry: AvatarEntry): Promise<void> {
     S.arApplyPromise = run.catch(() => {});
     return run;
 }
-export async function arApplyAvatarExec(entry: AvatarEntry): Promise<void> {
+async function arApplyAvatarExec(entry: AvatarEntry): Promise<void> {
     try {
         const full = await arFullData(entry);
         const isGif = arIsGif(full);
@@ -226,7 +192,7 @@ export async function arApplyAvatarExec(entry: AvatarEntry): Promise<void> {
                 const code = gifErr?.body?.code ?? gifErr?.status;
                 const isNitroErr = code === 50035 || code === 10002 || String(gifErr?.body?.message ?? "").toLowerCase().includes("nitro");
                 if (!isNitroErr) throw gifErr;
-                const fb = await arGifFirstFramePng(full, entry.cropParams);
+                const fb = await arRenderCrop(full, entry.cropParams);
                 if (!S.pluginActive) return;
                 await RestAPI.patch({ url: "/users/@me", body: { avatar: fb } });
                 if (!S.pluginActive) return;
@@ -236,7 +202,7 @@ export async function arApplyAvatarExec(entry: AvatarEntry): Promise<void> {
         }
         const data = await arPrepareForDiscord(full);
         if (!S.pluginActive) return;
-        if (!data?.split(",")[1] || data.split(",")[1].length < 10) throw new Error("Invalid image data");
+        if (data.length - data.indexOf(",") - 1 < 10) throw new Error("Invalid image data");
         await RestAPI.patch({ url: "/users/@me", body: { avatar: data } });
         if (!S.pluginActive) return;
         arToast(`Avatar → ${entry.label}`);
@@ -256,7 +222,7 @@ export function arGetActive(): AvatarEntry[] {
     });
 }
 export async function arRotateNext(): Promise<void> {
-    if (!S.pluginActive || S.isManualStop || S.wasInvisible || S.netGuardPaused) return;
+    if (halted()) return;
     const active = arGetActive();
     if (!active.length) { arSchedule(); return; }
     let idx: number;
@@ -264,16 +230,15 @@ export async function arRotateNext(): Promise<void> {
     else { idx = S.arSeqIndex % active.length; S.arSeqIndex = (S.arSeqIndex + 1) % active.length; }
     if (idx >= active.length) idx = 0;
     await arApplyAvatar(active[idx]);
-    if (!S.pluginActive || S.isManualStop || S.wasInvisible || S.netGuardPaused) return;
-    await arSaveMeta();
-    if (!S.pluginActive || S.isManualStop || S.wasInvisible || S.netGuardPaused) return;
+    if (!S.pluginActive) return;
+    void arSaveMeta();
     arSchedule();
 }
 export function arSchedule() {
     netTouch();
     if (S.arRotatorTimer) clearTimeout(S.arRotatorTimer);
     S.arRotatorTimer = null;
-    if (!settings.store.avatarEnabled || !S.pluginActive || S.isManualStop || S.wasInvisible || S.netGuardPaused || !arGetActive().length) return;
+    if (!settings.store.avatarEnabled || halted() || !arGetActive().length) return;
     const ms = Math.max(1, settings.store.avatarIntervalSeconds || AR_DEFAULT_S) * 1000;
     S.arRotatorTimer = setTimeout(arRotateNext, S.netGuardMultiplier > 1 ? ms * S.netGuardMultiplier : ms);
     emit();
@@ -291,20 +256,22 @@ export function arStopRotator() {
     if (S.arRotatorTimer) { clearTimeout(S.arRotatorTimer); S.arRotatorTimer = null; }
     emit();
 }
+export function downloadJSON(name: string, obj: unknown) {
+    const href = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" }));
+    Object.assign(document.createElement("a"), { href, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
 export async function arExportJSON() {
     const avatars = await Promise.all(S.arAvatars.map(async e => ({ label: e.label, data: await arFullData(e) })));
-    const a = Object.assign(document.createElement("a"), {
-        href: "data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify({ version: 6, avatars }, null, 2)),
-        download: "avatar-rotator.json",
-    });
-    a.click(); arToast("Exported");
+    downloadJSON("avatar-rotator.json", { version: 6, avatars });
+    arToast("Exported");
 }
 export async function arImportJSON(file: File): Promise<AvatarEntry[]> {
     const obj = JSON.parse(await file.text());
     const raw = Array.isArray(obj) ? obj : (obj.avatars ?? []);
     return raw.filter((x: any) => typeof x.data === "string" && typeof x.label === "string").map((x: any) => ({ id: arUid(), label: x.label, data: x.data }));
 }
-export const arGifCropOk = (): boolean => AR_GIF_CROP && typeof (globalThis as any).ImageDecoder === "function";
+export const arGifCropOk = (): boolean => typeof (globalThis as any).ImageDecoder === "function";
 export interface GifCtl { cancelled: boolean; }
 function gifPalette(hist: Uint32Array, maxColors: number): { pal: Uint8Array; map: Uint8Array } {
     const ch = (b: number, c: number) => c === 0 ? (b >> 10) & 31 : c === 1 ? (b >> 5) & 31 : b & 31;
@@ -363,7 +330,7 @@ function gifLzw(px: Uint8Array): Uint8Array {
     if (nb > 0) buf[bp++] = acc & 255;
     return buf.subarray(0, bp);
 }
-export function gifEncode(frames: Uint16Array[], delaysCs: number[], size: number, hist: Uint32Array, hasAlpha: boolean): Uint8Array[] {
+function gifEncode(frames: Uint16Array[], delaysCs: number[], size: number, hist: Uint32Array, hasAlpha: boolean): Uint8Array[] {
     const { pal, map } = gifPalette(hist, hasAlpha ? 255 : 256);
     const lo = size & 255, hi = size >> 8;
     const out: Uint8Array[] = [];
@@ -387,21 +354,17 @@ export function gifEncode(frames: Uint16Array[], delaysCs: number[], size: numbe
 const gifYield = () => new Promise<void>(r => setTimeout(r, 0));
 export async function arCropGif(src: string, cp: CropParams, onProgress?: (done: number, total: number) => void, ctl: GifCtl = { cancelled: false }): Promise<string> {
     const ID = (globalThis as any).ImageDecoder;
-    if (!AR_GIF_CROP || !ID) throw new Error("GIF crop non supportato in questo browser");
-    const raw = atob(src.split(",")[1] ?? "");
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    const dec = new ID({ data: bytes, type: "image/gif" });
+    if (!ID) throw new Error("GIF crop non supportato in questo browser");
+    const dec = new ID({ data: arBytes(src), type: "image/gif" });
     try {
         await dec.tracks.ready;
         const total: number = dec.tracks.selectedTrack.frameCount;
         if (!total) throw new Error("GIF vuota");
         const step = Math.max(1, Math.ceil(total / AR_GIF_MAX_FRAMES));
         const t0 = performance.now();
-        if (settings.store.enableLogs) console.log(`[RS/GifCrop] ${total} frames, keeping every ${step}`);
-        const S = AR_GIF_S, ratio = S / AR_CIRC_D;
-        const cv = document.createElement("canvas"); cv.width = S; cv.height = S;
-        const ctx = cv.getContext("2d", { willReadFrequently: true })!;
+        log("log", `[RS/GifCrop] ${total} frames, keeping every ${step}`);
+        const S = AR_GIF_S;
+        const ctx = newCtx(S, S, { willReadFrequently: true });
         const hist = new Uint32Array(32768), frames: Uint16Array[] = [], delays: number[] = [];
         let hasAlpha = false;
         for (let i = 0; i < total; i++) {
@@ -410,12 +373,7 @@ export async function arCropGif(src: string, cp: CropParams, onProgress?: (done:
             const cs = Math.round((image.duration || 100000) / 10000);
             if (i % step === 0) {
                 ctx.clearRect(0, 0, S, S);
-                ctx.save();
-                ctx.translate(S / 2 + cp.ox * ratio, S / 2 + cp.oy * ratio);
-                ctx.rotate(cp.rot * Math.PI / 180);
-                ctx.scale(cp.zoom * ratio, cp.zoom * ratio);
-                ctx.drawImage(image, -image.displayWidth / 2, -image.displayHeight / 2, image.displayWidth, image.displayHeight);
-                ctx.restore();
+                drawCrop(ctx, S, image, image.displayWidth, image.displayHeight, cp);
                 const px = ctx.getImageData(0, 0, S, S).data, q = new Uint16Array(S * S);
                 for (let p = 0, o = 0; p < q.length; p++, o += 4) {
                     if (px[o + 3] < 128) { q[p] = 0x8000; hasAlpha = true; }
@@ -433,22 +391,22 @@ export async function arCropGif(src: string, cp: CropParams, onProgress?: (done:
         const size = parts.reduce((a, b) => a + b.length, 0);
         if (size > 9_500_000) throw new Error(`GIF troppo grande dopo il crop (${(size / 1e6).toFixed(1)} MB)`);
         const url = await arBlobToDataUrl(new Blob(parts as BlobPart[], { type: "image/gif" }));
-        if (settings.store.enableLogs) console.log(`[RS/GifCrop] done: ${frames.length} frames, ${(size / 1024) | 0} KB, ${Math.round(performance.now() - t0)} ms`);
+        log("log", `[RS/GifCrop] done: ${frames.length} frames, ${(size / 1024) | 0} KB, ${Math.round(performance.now() - t0)} ms`);
         return url;
     } finally { try { dec.close(); } catch { /* già chiuso */ } }
 }
-export function bcrPickFromFavs(): string {
+function bcrPickFromFavs(): string {
     if (!S.bcrFavorites.length) return bcrRandomHex();
     const available = S.bcrFavorites.filter(c => !S.bcrUsedFavs.includes(c));
     if (!available.length) { S.bcrUsedFavs = []; return bcrPickFromFavs(); }
     const color = available[Math.floor(Math.random() * available.length)];
     S.bcrUsedFavs = [...S.bcrUsedFavs, color]; return color;
 }
-export function bcrGetBaseHsv(): [number, number, number] {
+function bcrGetBaseHsv(): [number, number, number] {
     const base = settings.store.bannerCustomBaseColor ?? "#c084fc";
     return bcrIsValidHex(base) ? bcrHexToHsv(base) : [270, 0.48, 0.79];
 }
-export function bcrFavsAvgHue(): number | null {
+function bcrFavsAvgHue(): number | null {
     if (!S.bcrFavorites.length) return null;
     let x = 0, y = 0;
     for (const hex of S.bcrFavorites) {
@@ -459,31 +417,26 @@ export function bcrFavsAvgHue(): number | null {
     if (deg < 0) deg += 360;
     return deg;
 }
-export async function bcrGetAvatarHue(fallback?: number): Promise<number> {
+async function bcrGetAvatarHue(fallback?: number): Promise<number> {
     if (S.bcrCachedHue !== null) return S.bcrCachedHue;
     const rnd = () => fallback ?? Math.random() * 360;
     try {
         const me = await RestAPI.get({ url: "/users/@me" });
         const { avatar, id } = me?.body ?? {};
         if (!avatar || !id) return rnd();
-        return await new Promise<number>(res => {
-            const img = new Image(); img.crossOrigin = "anonymous";
-            img.onload = () => {
-                const cv = document.createElement("canvas"); cv.width = 8; cv.height = 8;
-                const ctx = cv.getContext("2d")!; ctx.drawImage(img, 0, 0, 8, 8);
-                const d = ctx.getImageData(0, 0, 8, 8).data;
-                let rS = 0, gS = 0, bS = 0, n = 0;
-                for (let i = 0; i < d.length; i += 4) { if (d[i + 3] > 128) { rS += d[i]; gS += d[i + 1]; bS += d[i + 2]; n++; } }
-                if (!n) { res(rnd()); return; }
-                const hex = "#" + [rS, gS, bS].map(x => Math.round(x / n).toString(16).padStart(2, "0")).join("");
-                S.bcrCachedHue = bcrHexToHsv(hex)[0]; res(S.bcrCachedHue!);
-            };
-            img.onerror = () => res(rnd());
-            img.src = `https://cdn.discordapp.com/avatars/${id}/${avatar}.webp?size=32`;
-        });
+        const img = new Image(); img.crossOrigin = "anonymous";
+        img.src = `https://cdn.discordapp.com/avatars/${id}/${avatar}.webp?size=32`;
+        await img.decode();
+        const ctx = newCtx(8, 8); ctx.drawImage(img, 0, 0, 8, 8);
+        const d = ctx.getImageData(0, 0, 8, 8).data;
+        let rS = 0, gS = 0, bS = 0, n = 0;
+        for (let i = 0; i < d.length; i += 4) { if (d[i + 3] > 128) { rS += d[i]; gS += d[i + 1]; bS += d[i + 2]; n++; } }
+        if (!n) return rnd();
+        const hex = "#" + [rS, gS, bS].map(x => Math.round(x / n).toString(16).padStart(2, "0")).join("");
+        return S.bcrCachedHue = bcrHexToHsv(hex)[0];
     } catch { return rnd(); }
 }
-export function bcrBuildShadeSequence(lightFirst: boolean): string[] {
+function bcrBuildShadeSequence(lightFirst: boolean): string[] {
     const [h, s] = bcrGetBaseHsv(); const steps = 20; const seq: string[] = [];
     for (let i = 0; i < steps; i++) { const t = i / (steps - 1); const l = lightFirst ? 88 - t * 83 : 5 + t * 83; seq.push(bcrHslToHex(h, s * 100, l)); }
     return seq;
@@ -501,52 +454,63 @@ const BCR_GEN: Partial<Record<BcrCycleMode, () => string>> = {
     sunset: () => bcrHslToHex(rnd(0, 55), rnd(70, 100), rnd(28, 66)),
     ocean: () => bcrHslToHex(rnd(175, 225), rnd(50, 95), rnd(18, 60)),
 };
+const batch = (gen: () => string, size = 32) => bcrSfShuffle(bcrBuildBatch(size, gen));
+const near = (hue: number, r: number, s0 = 40, s1 = 95, l0 = 20, l1 = 70) => () => bcrHslToHex(hue + rnd(-r, r), rnd(s0, s1), rnd(l0, l1));
+const spread = (offsets: number[], count: number, r: number, s0: number, s1: number, l0: number, l1: number) => {
+    const h0 = rnd(0, 360);
+    return bcrSfShuffle(offsets.flatMap(o => Array.from({ length: count }, near(h0 + o, r, s0, s1, l0, l1))));
+};
+function takeFrom(key: "bcrRandomBatch" | "bcrSeqBatch", fill: () => string[]): string {
+    if (!S[key].length) S[key] = fill();
+    return S[key].shift()!;
+}
 export async function bcrPickNextColor(): Promise<string> {
     const mode = (settings.store.bannerMode ?? "full_random") as BcrCycleMode;
     const R = Math.max(1, Math.min(180, settings.store.bannerHueRadius ?? 35));
     const gen = BCR_GEN[mode];
-    if (gen) { if (!S.bcrRandomBatch.length) S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(32, gen)); return S.bcrRandomBatch.shift()!; }
-    if (mode === "avatar_hue") {
-        if (!S.bcrRandomBatch.length) { const hue = await bcrGetAvatarHue(); S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(32, () => bcrHslToHex(hue + (Math.random() * 2 - 1) * R, 40 + Math.random() * 55, 20 + Math.random() * 50))); }
+    if (gen) return takeFrom("bcrRandomBatch", () => batch(gen));
+    const hueBatch = async (r: number, fallback?: number, ...range: number[]) => {
+        if (!S.bcrRandomBatch.length) S.bcrRandomBatch = batch(near(await bcrGetAvatarHue(fallback), r, ...range), mode === "analogous" ? 24 : 32);
         return S.bcrRandomBatch.shift()!;
+    };
+    switch (mode) {
+        case "avatar_hue": return hueBatch(R);
+        case "analogous": return hueBatch(Math.min(R, 60), undefined, 45, 95, 22, 70);
+        case "mono_cycle": return takeFrom("bcrRandomBatch", () => batch(near(bcrGetBaseHsv()[0], 0, 25, 95, 10, 85)));
+        case "gradient_walk": {
+            const [h, s, l] = S.bcrGradientState ?? [rnd(0, 360), rnd(50, 90), rnd(25, 65)];
+            S.bcrGradientState = [(h + rnd(12, 40)) % 360, Math.max(30, Math.min(95, s + rnd(-10, 10))), Math.max(14, Math.min(76, l + rnd(-7, 7)))];
+            return bcrHslToHex(...S.bcrGradientState);
+        }
+        case "chromatic": return takeFrom("bcrSeqBatch", () => {
+            const base = S.bcrSeqBaseHue;
+            S.bcrSeqBaseHue = (base + 15) % 360;
+            return Array.from({ length: 24 }, (_, i) => bcrHslToHex((base + 15 * i) % 360, 75, 42));
+        });
+        case "rgb_loop": return takeFrom("bcrSeqBatch", () => [0, 120, 240].flatMap(h => Array.from({ length: 8 }, (_, i) => bcrHslToHex(h, 55 + i * 5, 20 + i * 7))));
+        case "complementary": return takeFrom("bcrSeqBatch", () => spread([0, 180], 8, 5, 50, 90, 25, 65));
+        case "triadic": return takeFrom("bcrSeqBatch", () => spread([0, 120, 240], 6, 4, 55, 90, 28, 63));
+        case "shade_light_dark": return takeFrom("bcrSeqBatch", () => bcrBuildShadeSequence(true));
+        case "shade_dark_light": return takeFrom("bcrSeqBatch", () => bcrBuildShadeSequence(false));
+        case "shade_oscillate": {
+            if (!S.bcrSeqBatch.length) { S.bcrSeqBatch = bcrBuildShadeSequence(true); S.bcrShadeStep = 0; S.bcrShadeDir = 1; }
+            const out = S.bcrSeqBatch[S.bcrShadeStep];
+            S.bcrShadeStep += S.bcrShadeDir;
+            if (S.bcrShadeStep >= S.bcrSeqBatch.length - 1) S.bcrShadeDir = -1;
+            if (S.bcrShadeStep <= 0) S.bcrShadeDir = 1;
+            return out;
+        }
+        case "favs_sequential": return S.bcrFavorites.length ? takeFrom("bcrSeqBatch", () => [...S.bcrFavorites]) : bcrRandomHex();
+        case "favorites_only": return bcrPickFromFavs();
+        case "favorites_mix":
+        case "favorites_hue":
+            if (S.bcrFavorites.length && Math.random() < 0.5) return bcrPickFromFavs();
+            return mode === "favorites_mix" ? takeFrom("bcrRandomBatch", () => batch(bcrRandomHex)) : hueBatch(R, bcrFavsAvgHue() ?? undefined);
+        case "favs_shade": {
+            const [h, s, v] = bcrHexToHsv(bcrPickFromFavs());
+            return bcrHslToHex(h, s * 100, Math.max(8, Math.min(88, v * 100 + rnd(-40, 40))));
+        }
     }
-    if (mode === "mono_cycle") {
-        if (S.bcrMonoBaseHue === null || !S.bcrRandomBatch.length) { const [h] = bcrGetBaseHsv(); S.bcrMonoBaseHue = h; S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(32, () => bcrHslToHex(S.bcrMonoBaseHue!, 25 + Math.random() * 70, 10 + Math.random() * 75))); }
-        return S.bcrRandomBatch.shift()!;
-    }
-    if (mode === "gradient_walk") {
-        if (!S.bcrGradientState) S.bcrGradientState = [Math.random() * 360, 50 + Math.random() * 40, 25 + Math.random() * 40];
-        S.bcrGradientState = [(S.bcrGradientState[0] + 12 + Math.random() * 28) % 360, Math.max(30, Math.min(95, S.bcrGradientState[1] + (Math.random() - 0.5) * 20)), Math.max(14, Math.min(76, S.bcrGradientState[2] + (Math.random() - 0.5) * 14))];
-        return bcrHslToHex(...S.bcrGradientState);
-    }
-    if (mode === "chromatic") {
-        if (!S.bcrSeqBatch.length) { const STEPS = 24; S.bcrSeqBatch = Array.from({ length: STEPS }, (_, i) => bcrHslToHex((S.bcrSeqBaseHue + (360 / STEPS) * i) % 360, 75, 42)); S.bcrSeqBaseHue = (S.bcrSeqBaseHue + 15) % 360; }
-        return S.bcrSeqBatch.shift()!;
-    }
-    if (mode === "rgb_loop") {
-        if (!S.bcrSeqBatch.length) { const r2: string[] = Array.from({ length: 8 }, (_, i) => bcrHslToHex(0, 55 + i * 5, 20 + i * 7)); const g2: string[] = Array.from({ length: 8 }, (_, i) => bcrHslToHex(120, 55 + i * 5, 20 + i * 7)); const b2: string[] = Array.from({ length: 8 }, (_, i) => bcrHslToHex(240, 55 + i * 5, 20 + i * 7)); S.bcrSeqBatch = [...r2, ...g2, ...b2]; }
-        return S.bcrSeqBatch.shift()!;
-    }
-    if (mode === "complementary") {
-        if (!S.bcrSeqBatch.length) { const h0 = Math.random() * 360; S.bcrSeqBatch = bcrSfShuffle([...Array.from({ length: 8 }, () => bcrHslToHex(h0 + (Math.random() - 0.5) * 10, 50 + Math.random() * 40, 25 + Math.random() * 40)), ...Array.from({ length: 8 }, () => bcrHslToHex((h0 + 180) % 360 + (Math.random() - 0.5) * 10, 50 + Math.random() * 40, 25 + Math.random() * 40))]); }
-        return S.bcrSeqBatch.shift()!;
-    }
-    if (mode === "triadic") {
-        if (!S.bcrSeqBatch.length) { const h0 = Math.random() * 360; S.bcrSeqBatch = bcrSfShuffle([...Array.from({ length: 6 }, () => bcrHslToHex(h0 + (Math.random() - 0.5) * 8, 55 + Math.random() * 35, 28 + Math.random() * 35)), ...Array.from({ length: 6 }, () => bcrHslToHex((h0 + 120) % 360 + (Math.random() - 0.5) * 8, 55 + Math.random() * 35, 28 + Math.random() * 35)), ...Array.from({ length: 6 }, () => bcrHslToHex((h0 + 240) % 360 + (Math.random() - 0.5) * 8, 55 + Math.random() * 35, 28 + Math.random() * 35))]); }
-        return S.bcrSeqBatch.shift()!;
-    }
-    if (mode === "analogous") {
-        if (!S.bcrRandomBatch.length) { const hue = await bcrGetAvatarHue(); S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(24, () => bcrHslToHex(hue + (Math.random() * 2 - 1) * Math.min(R, 60), 45 + Math.random() * 50, 22 + Math.random() * 48))); }
-        return S.bcrRandomBatch.shift()!;
-    }
-    if (mode === "shade_light_dark") { if (!S.bcrSeqBatch.length) { S.bcrSeqBatch = bcrBuildShadeSequence(true); S.bcrShadeStep = 0; } const out1 = S.bcrSeqBatch[S.bcrShadeStep % S.bcrSeqBatch.length]; S.bcrShadeStep++; if (S.bcrShadeStep >= S.bcrSeqBatch.length) S.bcrSeqBatch = []; return out1; }
-    if (mode === "shade_dark_light") { if (!S.bcrSeqBatch.length) { S.bcrSeqBatch = bcrBuildShadeSequence(false); S.bcrShadeStep = 0; } const out2 = S.bcrSeqBatch[S.bcrShadeStep % S.bcrSeqBatch.length]; S.bcrShadeStep++; if (S.bcrShadeStep >= S.bcrSeqBatch.length) S.bcrSeqBatch = []; return out2; }
-    if (mode === "shade_oscillate") { if (!S.bcrSeqBatch.length) { S.bcrSeqBatch = bcrBuildShadeSequence(true); S.bcrShadeStep = 0; S.bcrShadeDir = 1; } const out3 = S.bcrSeqBatch[Math.max(0, Math.min(S.bcrSeqBatch.length - 1, S.bcrShadeStep))]; S.bcrShadeStep += S.bcrShadeDir; if (S.bcrShadeStep >= S.bcrSeqBatch.length - 1) S.bcrShadeDir = -1; if (S.bcrShadeStep <= 0) S.bcrShadeDir = 1; return out3; }
-    if (mode === "favs_sequential") { if (!S.bcrFavorites.length) return bcrRandomHex(); if (!S.bcrSeqBatch.length) S.bcrSeqBatch = [...S.bcrFavorites]; return S.bcrSeqBatch.shift()!; }
-    if (mode === "favorites_only") return bcrPickFromFavs();
-    if (mode === "favorites_mix") { if (S.bcrFavorites.length && Math.random() < 0.5) return bcrPickFromFavs(); if (!S.bcrRandomBatch.length) S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(32, bcrRandomHex)); return S.bcrRandomBatch.shift()!; }
-    if (mode === "favorites_hue") { if (S.bcrFavorites.length && Math.random() < 0.5) return bcrPickFromFavs(); if (!S.bcrRandomBatch.length) { const hue = await bcrGetAvatarHue(bcrFavsAvgHue() ?? undefined); S.bcrRandomBatch = bcrSfShuffle(bcrBuildBatch(32, () => bcrHslToHex(hue + (Math.random() * 2 - 1) * R, 40 + Math.random() * 55, 20 + Math.random() * 50))); } return S.bcrRandomBatch.shift()!; }
-    if (mode === "favs_shade") { const base = S.bcrFavorites.length ? bcrPickFromFavs() : bcrRandomHex(); const [hF, sF, vF] = bcrHexToHsv(base); const lF = vF * 100; return bcrHslToHex(hF, sF * 100, Math.max(8, Math.min(88, lF + (Math.random() * 2 - 1) * 40))); }
     return bcrRandomHex();
 }
 export async function bcrApplyColor(hex: string): Promise<void> {
@@ -554,7 +518,7 @@ export async function bcrApplyColor(hex: string): Promise<void> {
         try {
             await RestAPI.patch({ url: "/users/@me", body: { banner_color: hex } });
             if (!S.pluginActive) return;
-            S.bcrCurrentColor = hex; S.bcrOnColorApplied?.(hex); if (settings.store.bannerShowCurrentColor) emitNow();
+            S.bcrCurrentColor = hex; if (settings.store.bannerShowCurrentColor) emitNow();
             if (settings.store.bannerShowToast) showToast({ text: `Banner → ${hex}`, variant: "success" });
             await bcrSaveData();
         } catch (e: any) {
@@ -564,14 +528,32 @@ export async function bcrApplyColor(hex: string): Promise<void> {
     S.bcrApplyPromise = p;
     await p;
 }
-export async function bcrRotateNext(): Promise<void> { if (!S.pluginActive || S.isManualStop || S.wasInvisible) return; await bcrApplyColor(await bcrPickNextColor()); if (!S.pluginActive || S.isManualStop || S.wasInvisible) return; bcrSchedule(); }
-export function bcrSchedule() { netTouch(); if (S.bcrRotatorTimer) clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = null; if (!S.pluginActive || S.isManualStop || S.wasInvisible || bcrNitroBlocked()) return; const ms = Math.max(1, settings.store.bannerIntervalSeconds ?? BCR_DEFAULT_S) * 1000; S.bcrRotatorTimer = setTimeout(bcrRotateNext, S.netGuardMultiplier > 1 ? ms * S.netGuardMultiplier : ms); emit(); }
-export function bcrStartRotator(immediate = false) {
-    if (!S.pluginActive) return;
+let bcrRun = 0;
+async function bcrRotateNext(): Promise<void> {
+    if (halted()) return;
+    const run = bcrRun;
+    await bcrApplyColor(await bcrPickNextColor());
+    if (run === bcrRun) bcrSchedule();
+}
+export function bcrSchedule() {
+    netTouch();
     if (S.bcrRotatorTimer) clearTimeout(S.bcrRotatorTimer);
-    S.bcrRandomBatch = []; S.bcrSeqBatch = []; S.bcrUsedFavs = []; S.bcrGradientState = null; S.bcrMonoBaseHue = null; S.bcrSeqBaseHue = 0; S.bcrShadeStep = 0; S.bcrShadeDir = 1;
-    if (immediate) void bcrRotateNext(); else S.bcrRotatorTimer = setTimeout(bcrRotateNext, Math.max(1, settings.store.bannerIntervalSeconds ?? BCR_DEFAULT_S) * 1000);
+    S.bcrRotatorTimer = null;
+    if (halted() || bcrNitroBlocked()) return;
+    S.bcrRotatorTimer = setTimeout(bcrRotateNext, Math.max(1, settings.store.bannerIntervalSeconds ?? BCR_DEFAULT_S) * 1000 * Math.max(1, S.netGuardMultiplier));
     emit();
 }
-export function bcrStopRotator() { if (S.bcrRotatorTimer) { clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = null; } void bcrSaveData(); emit(); }
+export function bcrResetCycle() {
+    S.bcrRandomBatch = []; S.bcrSeqBatch = []; S.bcrUsedFavs = []; S.bcrGradientState = null; S.bcrSeqBaseHue = 0; S.bcrShadeStep = 0; S.bcrShadeDir = 1;
+}
+export function bcrStartRotator(immediate = false) {
+    if (!S.pluginActive) return;
+    bcrResetCycle();
+    if (immediate) void bcrRotateNext(); else bcrSchedule();
+}
+export function bcrStopRotator() {
+    bcrRun++;
+    if (S.bcrRotatorTimer) { clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = null; }
+    void bcrSaveData();
+}
 export const bcrSaveData = (): Promise<void> => { emit(); return DataStore.set(BCR_SK, { favorites: S.bcrFavorites, usedFavs: S.bcrUsedFavs, wasRunning: S.bcrRotatorTimer !== null, currentColor: S.bcrCurrentColor } as BcrStoreData); };

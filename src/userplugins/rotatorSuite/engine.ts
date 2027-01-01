@@ -8,32 +8,29 @@ import { DataStore } from "@api/index";
 import { findByProps } from "@webpack";
 import { FluxDispatcher, UserStore, showToast } from "@webpack/common";
 import { arGetActive, arSchedule, arStartRotator, arStopRotator, arToast, bcrApplyColor, bcrStartRotator, bcrStopRotator } from "./media";
-import { applyClan, applyStatus, globalTick, parseDiscordEmoji, pronounsForGuild, scheduleBioLoop, scheduleClanLoop, scheduleGlobalLoop, scheduleGlobalNickLoop, scheduleGuildPronounsTick, scheduleNickTick, schedulePronounsLoop, scheduleStatusLoop, startGuildPronouns, startNickGuild, stopAllGuildPronouns, stopAllNicks, stopBioTimer, stopClanTimer, stopGlobalNickTimer, stopGlobalTimer, stopGuildPronouns, stopNickGuild, stopPronounsTimer, stopStatusTimer } from "./rotators";
-import { getMs, settings } from "./settings";
+import { applyClan, applyStatus, bioLoop, clanLoop, globalNickLoop, globalSyncLoop, globalTick, parseDiscordEmoji, pronounsForGuild, pronounsLoop, scheduleGuildPronounsTick, scheduleNickTick, startGuildPronouns, startNickGuild, statusLoop, stopAllGuildPronouns, stopAllNicks, stopGuildPronouns, stopNickGuild } from "./rotators";
+import { getMs, log, settings } from "./settings";
 import type { WxCache } from "./shared";
-import { RS_CLOSE_LS, RS_CLOSE_SK, S, WX_EMOJI, bcrIsValidHex, emit, flushSave, getToken, guildPronounsTimers, hooks, nickTimers } from "./shared";
+import { RS_CLOSE_LS, RS_CLOSE_SK, S, WX_EMOJI, bcrIsValidHex, closeConfig, emit, flushSave, getToken, guildPronounsTimers, halted, nickTimers, setCloseConfig } from "./shared";
 
-export function stopAllRotators() {
+function stopRotators() {
     stopAllNicks(); stopAllGuildPronouns();
-    stopStatusTimer(); stopClanTimer();
-    stopBioTimer(); stopPronounsTimer(); stopGlobalNickTimer();
-    stopGlobalTimer(); stopVoiceWatcher(); bcrStopRotator(); arStopRotator();
-    wxStop();
-    emit();
+    for (const loop of [statusLoop, clanLoop, bioLoop, pronounsLoop, globalNickLoop, globalSyncLoop]) loop.stop();
+    stopVoiceWatcher(); bcrStopRotator(); arStopRotator();
 }
+export function stopAllRotators() { stopRotators(); wxStop(); }
 export function startAllRotators() {
     stopAllRotators();
-    if (!S.pluginActive) return;
-    if (S.isManualStop || S.wasInvisible || S.netGuardPaused) return;
+    if (halted()) return;
     if (settings.store.avatarEnabled && arGetActive().length) arStartRotator(false);
-    if (settings.store.clanEnabled) scheduleClanLoop();
+    if (settings.store.clanEnabled) clanLoop.schedule();
     if (settings.store.globalSync) {
-        globalTick(); scheduleGlobalLoop();
+        globalTick(); globalSyncLoop.schedule();
     } else {
-        if (settings.store.statusEnabled) scheduleStatusLoop();
-        if (settings.store.profileBioEnabled) scheduleBioLoop();
-        if (settings.store.profilePronounsEnabled) schedulePronounsLoop();
-        if (settings.store.globalNickEnabled) scheduleGlobalNickLoop();
+        if (settings.store.statusEnabled) statusLoop.schedule();
+        if (settings.store.profileBioEnabled) bioLoop.schedule();
+        if (settings.store.profilePronounsEnabled) pronounsLoop.schedule();
+        if (settings.store.globalNickEnabled) globalNickLoop.schedule();
         if (!settings.store.voiceActivateGlobal) {
             if (settings.store.nickEnabled)
                 for (const g of S.guilds.filter(x => x.enabled && !x.voiceActivated)) startNickGuild(g);
@@ -43,19 +40,23 @@ export function startAllRotators() {
     }
     if (settings.store.voiceActivateEnabled) startVoiceWatcher();
     if (settings.store.bannerEnabled) bcrStartRotator(false);
-    if ((settings.store as any).weatherEnabled) wxStart();
+    if (settings.store.weatherEnabled) wxStart();
     emit();
 }
-export function formatStopDuration(ms: number): string {
+function formatStopDuration(ms: number): string {
     if (ms < 60000) return `${Math.round(ms / 1000)}s`;
     if (ms < 3600000) return `${Math.round(ms / 60000)}m`;
     return `${Math.round(ms / 3600000)}h`;
+}
+export function clearGlobalStop() {
+    if (S.globalStopTimer) clearTimeout(S.globalStopTimer);
+    S.globalStopTimer = null; S.globalStopEndTime = null;
 }
 export function doGlobalStop(durationMs: number | null) {
     S.isManualStop = true;
     stopAllRotators();
     void applyOnCloseAll();
-    if (S.globalStopTimer) { clearTimeout(S.globalStopTimer); S.globalStopTimer = null; }
+    clearGlobalStop();
     if (durationMs !== null && durationMs > 0) {
         S.globalStopEndTime = Date.now() + durationMs;
         S.globalStopTimer = setTimeout(() => {
@@ -63,21 +64,18 @@ export function doGlobalStop(durationMs: number | null) {
             if (S.pluginActive && !S.wasInvisible) startAllRotators();
             showToast({ text: "All Rotators resumed (timer ended)", variant: "success" });
         }, durationMs);
-    } else {
-        S.globalStopEndTime = null;
     }
     emit();
     showToast({ text: durationMs ? `Rotators stopped for ${formatStopDuration(durationMs)}` : "All Rotators stopped" });
 }
 export function doGlobalResume() {
     S.isManualStop = false;
-    if (S.globalStopTimer) { clearTimeout(S.globalStopTimer); S.globalStopTimer = null; }
-    S.globalStopEndTime = null;
+    clearGlobalStop();
     if (S.pluginActive) startAllRotators();
     emit();
     showToast({ text: "All Rotators resumed", variant: "success" });
 }
-export function getMyCurrentStatus(): string {
+function getMyCurrentStatus(): string {
     try {
         if (!S.cachedPresenceStore) S.cachedPresenceStore = findByProps("getStatus", "getActivities");
         const user = UserStore.getCurrentUser();
@@ -93,14 +91,14 @@ function checkInvisible() {
     if (nowInvis && !S.wasInvisible) {
         if (!settings.store.stopOnInvisible) return;
         S.wasInvisible = true;
-        if (settings.store.enableLogs) console.log(`[RS/Presence] invisible: rotators paused`);
+        log("log", `[RS/Presence] invisible: rotators paused`);
         stopAllRotators();
         void applyOnCloseAll();
         emit();
         showToast({ text: "Invisible detected - Rotators paused" });
     } else if (!nowInvis && S.wasInvisible) {
         S.wasInvisible = false;
-        if (settings.store.enableLogs) console.log(`[RS/Presence] visible: rotators resumed`);
+        log("log", `[RS/Presence] visible: rotators resumed`);
         if (!S.isManualStop && S.pluginActive) startAllRotators();
         emit();
         showToast({ text: "Status visible - Rotators resumed", variant: "success" });
@@ -131,7 +129,7 @@ export function getMyVoiceGuildId(): string | null {
         return ch ? (ch.guild_id ?? "DM") : null;
     } catch { return null; }
 }
-export function onVoiceJoin(guildId: string | null) {
+function onVoiceJoin(guildId: string | null) {
     if (!S.pluginActive || settings.store.globalSync) return;
     if (settings.store.voiceActivateGlobal) {
         if (settings.store.nickEnabled)
@@ -150,7 +148,7 @@ export function onVoiceJoin(guildId: string | null) {
     if (g.guildPronounsEnabled && pronounsForGuild(g).length > 0 && settings.store.serverPronounsEnabled && g.pronounsVoiceEnabled && !guildPronounsTimers.has(g.id))
         scheduleGuildPronounsTick(g, 300);
 }
-export function onVoiceLeave(prevGuildId: string | null) {
+function onVoiceLeave(prevGuildId: string | null) {
     if (!S.pluginActive) return;
     if (settings.store.voiceActivateGlobal) { stopAllNicks(); stopAllGuildPronouns(); return; }
     if (!prevGuildId || prevGuildId === "DM") return;
@@ -165,7 +163,7 @@ function checkVoice() {
     const curr = getMyVoiceGuildId();
     if (curr === S.lastVoiceGuildId) return;
     const prev = S.lastVoiceGuildId; S.lastVoiceGuildId = curr;
-    if (settings.store.enableLogs) console.log(`[RS/Voice] ${prev ?? "-"} -> ${curr ?? "-"}`);
+    log("log", `[RS/Voice] ${prev ?? "-"} -> ${curr ?? "-"}`);
     if (curr && !prev) onVoiceJoin(curr);
     else if (!curr && prev) onVoiceLeave(prev);
     else { onVoiceLeave(prev); onVoiceJoin(curr); }
@@ -195,51 +193,43 @@ export function stopVoiceWatcher() {
     if (voiceTimer) { clearTimeout(voiceTimer); voiceTimer = null; }
     S.lastVoiceGuildId = null;
 }
+function checkBannerNitro() {
+    if (!settings.store.bannerNitroCheck) return;
+    if (arHasNitro()) {
+        if (S.bcrRotatorTimer === null) return;
+        bcrStopRotator();
+        arToast("Nitro detected - ColorBanner paused. Disable Nitro Check in Banner tab to override.", "failure");
+    } else if (settings.store.bannerEnabled && S.bcrRotatorTimer === null && !halted()) {
+        bcrStartRotator(false);
+        arToast("Nitro no longer detected - ColorBanner resumed.");
+    }
+}
 export function startNitroWatcher() {
     stopNitroWatcher();
     if (!settings.store.bannerNitroCheck) return;
-    const check = () => {
-        if (!S.pluginActive || !settings.store.bannerNitroCheck) return;
-        if (arHasNitro()) {
-            if (S.bcrRotatorTimer !== null) {
-                bcrStopRotator();
-                emit();
-                arToast("Nitro detected - ColorBanner paused. Disable Nitro Check in Banner tab to override.", "failure");
-            }
-        } else if (settings.store.bannerEnabled && S.bcrRotatorTimer === null && !S.isManualStop && !S.wasInvisible) {
-            bcrStartRotator(false);
-            emit();
-            arToast("Nitro no longer detected - ColorBanner resumed.");
-        }
-    };
-    check();
-    UserStore.addChangeListener(check);
-    (startNitroWatcher as any)._cleanup = () => UserStore.removeChangeListener(check);
+    checkBannerNitro();
+    UserStore.addChangeListener(checkBannerNitro);
+}
+export const stopNitroWatcher = () => UserStore.removeChangeListener(checkBannerNitro);
+let lastHasNitro = false;
+function checkAvatarNitro() {
+    if (!settings.store.avatarNitroCheck) return;
+    const has = arHasNitro();
+    if (has !== lastHasNitro) {
+        lastHasNitro = has;
+        if (!has) arToast("No Nitro detected - GIFs excluded from avatar rotation.", "failure");
+        else arToast("Nitro detected - GIFs re-included in avatar rotation.");
+    }
+    if (settings.store.avatarEnabled && !S.arRotatorTimer) arSchedule();
 }
 export function startAvatarNitroWatcher() {
     stopAvatarNitroWatcher();
     if (!settings.store.avatarNitroCheck) return;
-    let lastHasNitro = arHasNitro();
-    const check = () => {
-        if (!S.pluginActive || !settings.store.avatarNitroCheck) return;
-        const has = arHasNitro();
-        if (has !== lastHasNitro) {
-            lastHasNitro = has;
-            if (!has) arToast("No Nitro detected - GIFs excluded from avatar rotation.", "failure");
-            else arToast("Nitro detected - GIFs re-included in avatar rotation.");
-        }
-        if (settings.store.avatarEnabled && !S.arRotatorTimer && arGetActive().length) arSchedule();
-    };
-    check();
-    UserStore.addChangeListener(check);
-    (startAvatarNitroWatcher as any)._cleanup = () => UserStore.removeChangeListener(check);
+    lastHasNitro = arHasNitro();
+    checkAvatarNitro();
+    UserStore.addChangeListener(checkAvatarNitro);
 }
-export function stopAvatarNitroWatcher() {
-    if ((startAvatarNitroWatcher as any)._cleanup) { (startAvatarNitroWatcher as any)._cleanup(); delete (startAvatarNitroWatcher as any)._cleanup; }
-}
-export function stopNitroWatcher() {
-    if ((startNitroWatcher as any)._cleanup) { (startNitroWatcher as any)._cleanup(); delete (startNitroWatcher as any)._cleanup; }
-}
+export const stopAvatarNitroWatcher = () => UserStore.removeChangeListener(checkAvatarNitro);
 export function arHasNitro(): boolean {
     try {
         const u = UserStore.getCurrentUser() as any;
@@ -271,16 +261,13 @@ export function _netGetRtt(): number {
     return 0;
 }
 function _netEval() {
-    if (!S.pluginActive || !(settings.store as any).netGuardEnabled) return;
+    if (!S.pluginActive || !settings.store.netGuardEnabled) return;
     const rtt = _netGetRtt();
-    const th = Math.max(50, Number((settings.store as any).netGuardRttThreshold) || 200);
+    const th = Math.max(50, Number(settings.store.netGuardRttThreshold) || 200);
     if (rtt === 0 || rtt <= th) {
         S._netHighCount = 0;
-        if (S.netGuardPaused) {
+        if (S.netGuardPaused || S.netGuardMultiplier > 1) {
             S.netGuardPaused = false;
-            S.netGuardMultiplier = 1;
-            if (!S.isManualStop && !S.wasInvisible) startAllRotators();
-        } else if (S.netGuardMultiplier > 1) {
             S.netGuardMultiplier = 1;
             if (!S.isManualStop && !S.wasInvisible) startAllRotators();
         }
@@ -291,11 +278,7 @@ function _netEval() {
             if (!S.netGuardPaused) {
                 S.netGuardPaused = true;
                 S.netGuardMultiplier = 0;
-                stopAllNicks(); stopAllGuildPronouns();
-                stopStatusTimer(); stopClanTimer();
-                stopBioTimer(); stopPronounsTimer(); stopGlobalNickTimer();
-                stopGlobalTimer(); stopVoiceWatcher(); bcrStopRotator(); arStopRotator();
-                emit();
+                stopRotators();
             }
         } else {
             const newM = rtt > th * 1.5 ? 5 : 3;
@@ -313,65 +296,46 @@ export function _netApply() {
     if (netTimer) { clearTimeout(netTimer); netTimer = null; }
     _netEval();
     const netNow = S.netGuardPaused ? "paused" : S.netGuardMultiplier > 1 ? `slow x${S.netGuardMultiplier}` : "ok";
-    if (netNow !== netPrev) { netPrev = netNow; if (settings.store.enableLogs) console.log(`[RS/Net] ${netNow} (rtt ${_netGetRtt()}ms)`); }
-    if (S.pluginActive && (settings.store as any).netGuardEnabled && (S.netGuardPaused || S.netGuardMultiplier > 1 || S._netHighCount > 0))
+    if (netNow !== netPrev) { netPrev = netNow; log("log", `[RS/Net] ${netNow} (rtt ${_netGetRtt()}ms)`); }
+    if (S.pluginActive && settings.store.netGuardEnabled && (S.netGuardPaused || S.netGuardMultiplier > 1 || S._netHighCount > 0))
         netTimer = setTimeout(_netApply, 4000);
 }
 export function netTouch() {
-    if (!(settings.store as any).netGuardEnabled || netTimer !== null || Date.now() - netLast < 5000) return;
+    if (!settings.store.netGuardEnabled || netTimer !== null || Date.now() - netLast < 5000) return;
     netLast = Date.now();
     setTimeout(_netApply, 0);
 }
-hooks.netTouch = netTouch;
+const netConnection = (): any => (navigator as any).connection;
 export function stopNetGuard() {
     if (netTimer) { clearTimeout(netTimer); netTimer = null; }
-    try {
-        const c = (navigator as any).connection;
-        if (c && (c as any)._rsNG) { c.removeEventListener("change", (c as any)._rsNG); delete (c as any)._rsNG; }
-    } catch {}
-    if (S.netGuardPaused || S.netGuardMultiplier !== 1) { S.netGuardPaused = false; S.netGuardMultiplier = 1; }
-    S._netHighCount = 0;
+    netConnection()?.removeEventListener("change", _netApply);
+    S.netGuardPaused = false; S.netGuardMultiplier = 1; S._netHighCount = 0;
 }
 export function startNetGuard() {
-    if (!(settings.store as any).netGuardEnabled) return;
+    if (!settings.store.netGuardEnabled) return;
     stopNetGuard();
     _netApply();
-    try {
-        const c = (navigator as any).connection;
-        if (c) { (c as any)._rsNG = () => { if (S.pluginActive) _netApply(); }; c.addEventListener("change", (c as any)._rsNG); }
-    } catch {}
+    netConnection()?.addEventListener("change", _netApply);
 }
-export function _consoleOnHit() {
-    S._consoleErrCount++;
-    const th = Math.max(50, Number((settings.store as any).consoleCleanThreshold) || 500);
-    if (S._consoleErrCount >= th) { S._consoleErrCount = 0; console.clear(); }
+function consoleHit() {
+    if (++S._consoleErrCount < Math.max(50, Number(settings.store.consoleCleanThreshold) || 500)) return;
+    S._consoleErrCount = 0; console.clear();
 }
+let origConsole: Pick<Console, "error" | "warn"> | null = null;
 export function stopConsoleCleaner() {
-    if (S._consoleClearTimer) { clearInterval(S._consoleClearTimer); S._consoleClearTimer = null; }
-    if (S._consoleErrHandler) { window.removeEventListener("error", S._consoleErrHandler, true); S._consoleErrHandler = null; }
-    if (S._consoleRejHandler) { window.removeEventListener("unhandledrejection", S._consoleRejHandler, true); S._consoleRejHandler = null; }
-    if (S._consolePatched) {
-        S._consolePatched = false;
-        if (S._origConsoleErr) { console.error = S._origConsoleErr; S._origConsoleErr = null; }
-        if (S._origConsoleWarn) { console.warn = S._origConsoleWarn; S._origConsoleWarn = null; }
-    }
+    window.removeEventListener("error", consoleHit, true);
+    window.removeEventListener("unhandledrejection", consoleHit, true);
+    if (origConsole) { Object.assign(console, origConsole); origConsole = null; }
     S._consoleErrCount = 0;
 }
 export function startConsoleCleaner() {
-    if (!(settings.store as any).consoleCleanerEnabled) return;
+    if (!settings.store.consoleCleanerEnabled) return;
     stopConsoleCleaner();
-    S._consoleErrHandler = () => _consoleOnHit();
-    S._consoleRejHandler = () => _consoleOnHit();
-    window.addEventListener("error", S._consoleErrHandler, true);
-    window.addEventListener("unhandledrejection", S._consoleRejHandler, true);
-    if (!S._consolePatched) {
-        S._consolePatched = true;
-        S._origConsoleErr = console.error;
-        S._origConsoleWarn = console.warn;
-        const oe = S._origConsoleErr, ow = S._origConsoleWarn;
-        console.error = function(...a: any[]) { _consoleOnHit(); oe.apply(console, a); };
-        console.warn = function(...a: any[]) { _consoleOnHit(); ow.apply(console, a); };
-    }
+    window.addEventListener("error", consoleHit, true);
+    window.addEventListener("unhandledrejection", consoleHit, true);
+    const { error, warn } = origConsole = { error: console.error, warn: console.warn };
+    console.error = (...a: any[]) => { consoleHit(); error.apply(console, a); };
+    console.warn = (...a: any[]) => { consoleHit(); warn.apply(console, a); };
 }
 export async function wxFetch(city: string): Promise<WxCache | null> {
     try {
@@ -392,100 +356,72 @@ export function wxBuildText(cache: WxCache, template: string, useF: boolean): st
         .replace(/\{condition\}/g, cache.condition)
         .slice(0, 128);
 }
-export async function wxUpdate() {
-    if (!S.pluginActive) return;
-    const city = (settings.store as any).weatherCity?.trim();
-    if (!city) return;
-    const result = await wxFetch(city);
-    if (!result) return;
-    S.wxCache = result;
-    (window as any).__rsWx = { emoji: result.emoji, tempC: result.tempC, tempF: result.tempF, city: result.city, condition: result.condition };
-    if ((settings.store as any).weatherStandaloneEnabled) {
-        const tpl = (settings.store as any).weatherTemplate || "{emoji} {temp} · {city}";
-        const text = wxBuildText(result, tpl, (settings.store as any).weatherUnit === "F");
-        if (text) void applyStatus({ emojiName: null, emojiId: null, text });
-    }
-    emit();
+export function wxApply(w: WxCache) {
+    S.wxCache = w;
+    const { fetchedAt: _, ...rest } = w;
+    (window as any).__rsWx = rest;
 }
-export function wxSchedule() {
-    if (S.wxTimer) { clearTimeout(S.wxTimer); S.wxTimer = null; }
-    if (!S.pluginActive || !(settings.store as any).weatherEnabled) return;
-    const ms = Math.max(1, Number((settings.store as any).weatherIntervalMin) || 15) * 60_000;
-    S.wxTimer = setTimeout(() => { S.wxTimer = null; void wxUpdate().then(() => { if (S.pluginActive) wxSchedule(); }); }, ms);
+let wxRun = 0;
+async function wxLoop(run: number) {
+    const city = settings.store.weatherCity?.trim();
+    const result = city ? await wxFetch(city) : null;
+    if (run !== wxRun) return;
+    if (result) {
+        wxApply(result);
+        if (settings.store.weatherStandaloneEnabled) {
+            const text = wxBuildText(result, settings.store.weatherTemplate || "{emoji} {temp} · {city}", settings.store.weatherUnit === "F");
+            if (text) void applyStatus({ emojiName: null, emojiId: null, text });
+        }
+        emit();
+    }
+    S.wxTimer = setTimeout(wxLoop, Math.max(1, Number(settings.store.weatherIntervalMin) || 15) * 60_000, run);
 }
 export function wxStart() {
     wxStop();
-    if (!(settings.store as any).weatherEnabled) return;
-    void wxUpdate().then(() => { if (S.pluginActive) wxSchedule(); });
+    if (S.pluginActive && settings.store.weatherEnabled) void wxLoop(wxRun);
 }
 export function wxStop() {
+    wxRun++;
     if (S.wxTimer) { clearTimeout(S.wxTimer); S.wxTimer = null; }
 }
 export const saveCloseConfig = () => {
-    const cfg = { closeStatusEnabled: S.closeStatusEnabled, closeStatusText: S.closeStatusText, closeStatusEmoji: S.closeStatusEmoji, closeStatusType: S.closeStatusType, closeClanEnabled: S.closeClanEnabled, closeClanId: S.closeClanId, closeBannerEnabled: S.closeBannerEnabled, closeBannerColor: S.closeBannerColor };
-    DataStore.set(RS_CLOSE_SK, cfg);
+    const cfg = closeConfig();
+    void DataStore.set(RS_CLOSE_SK, cfg);
     try { localStorage.setItem(RS_CLOSE_LS, JSON.stringify(cfg)); } catch {}
 };
-export async function applyOnCloseAll(): Promise<void> {
-    if (S.closeStatusEnabled) {
-        const raw = S.closeStatusText.trim(); const emojiRaw = S.closeStatusEmoji.trim();
-        if (raw || emojiRaw) {
-            const parsed = parseDiscordEmoji(emojiRaw + (raw ? " " + raw : ""));
-            void applyStatus({ ...parsed, status: S.closeStatusType === "auto" ? undefined : S.closeStatusType, clearAfter: undefined });
-        }
-    }
-    if (S.closeClanEnabled) {
-        const id = S.closeClanId.trim();
-        if (id && /^\d{17,20}$/.test(id)) void applyClan(id);
-    }
-    if (S.closeBannerEnabled) {
-        try {
-            if (settings.store.bannerNitroCheck && arHasNitro()) {}
-            else {
-                const hex = S.closeBannerColor.trim();
-                if (bcrIsValidHex(hex)) { await S.bcrApplyPromise.catch(() => {}); void bcrApplyColor(hex); }
-            }
-        } catch {}
-    }
+function closeActions() {
+    const text = `${S.closeStatusEmoji.trim()} ${S.closeStatusText.trim()}`.trim();
+    const clan = S.closeClanId.trim(), banner = S.closeBannerColor.trim();
+    return {
+        status: S.closeStatusEnabled && text ? parseDiscordEmoji(text) : null,
+        presence: S.closeStatusType === "auto" ? undefined : S.closeStatusType,
+        clan: S.closeClanEnabled && /^\d{17,20}$/.test(clan) ? clan : null,
+        banner: S.closeBannerEnabled && bcrIsValidHex(banner) && !bcrNitroBlocked() ? banner : null,
+    };
 }
-export function loadCloseConfigSync(): void {
-    try {
-        const raw = localStorage.getItem(RS_CLOSE_LS);
-        if (!raw) return;
-        const c = JSON.parse(raw);
-        S.closeStatusEnabled = c.closeStatusEnabled ?? false;
-        S.closeStatusText = c.closeStatusText ?? "";
-        S.closeStatusEmoji = c.closeStatusEmoji ?? "";
-        S.closeStatusType = c.closeStatusType ?? "auto";
-        S.closeClanEnabled = c.closeClanEnabled ?? false;
-        S.closeClanId = c.closeClanId ?? "";
-        S.closeBannerEnabled = c.closeBannerEnabled ?? false;
-        S.closeBannerColor = c.closeBannerColor ?? "#111214";
-    } catch {}
+async function applyOnCloseAll(): Promise<void> {
+    const { status, presence, clan, banner } = closeActions();
+    if (status) void applyStatus({ ...status, status: presence });
+    if (clan) void applyClan(clan);
+    if (banner) { await S.bcrApplyPromise; void bcrApplyColor(banner); }
 }
-export function fireCloseKeepalive(): void {
+function fireCloseKeepalive(): void {
     const token = getToken(); if (!token) return;
-    const hdrs = { "authorization": token, "content-type": "application/json", "x-discord-locale": "en-US", "x-discord-timezone": "UTC" };
-    if (S.closeStatusEnabled) {
-        const raw = S.closeStatusText.trim(); const emojiRaw = S.closeStatusEmoji.trim();
-        if (raw || emojiRaw) {
-            const parsed = parseDiscordEmoji(emojiRaw + (raw ? " " + raw : ""));
-            fetch("https://discord.com/api/v9/users/@me/settings", { method: "PATCH", keepalive: true, headers: hdrs,
-                body: JSON.stringify({ custom_status: { text: parsed.text || null, emoji_name: parsed.emojiName ?? null, emoji_id: parsed.emojiId ?? null, expires_at: null } }) });
-            if (S.closeStatusType && S.closeStatusType !== "auto")
-                fetch("https://discord.com/api/v9/users/@me/settings", { method: "PATCH", keepalive: true, headers: hdrs, body: JSON.stringify({ status: S.closeStatusType }) });
-        }
+    const send = (path: string, body: object, method = "PATCH") => void fetch(`https://discord.com/api/v9/users/@me${path}`, {
+        method, keepalive: true, body: JSON.stringify(body),
+        headers: { "authorization": token, "content-type": "application/json", "x-discord-locale": "en-US", "x-discord-timezone": "UTC" },
+    });
+    const { status, presence, clan, banner } = closeActions();
+    if (status) {
+        send("/settings", { custom_status: { text: status.text || null, emoji_name: status.emojiName, emoji_id: status.emojiId, expires_at: null } });
+        if (presence) send("/settings", { status: presence });
     }
-    if (S.closeClanEnabled) {
-        const id = S.closeClanId.trim();
-        if (id && /^\d{17,20}$/.test(id))
-            fetch("https://discord.com/api/v9/users/@me/clan", { method: "PUT", keepalive: true, headers: hdrs, body: JSON.stringify({ identity_enabled: true, identity_guild_id: id }) });
-    }
-    if (S.closeBannerEnabled) {
-        try {
-            if (settings.store.bannerNitroCheck && arHasNitro()) {}
-            else { const hex = S.closeBannerColor.trim(); if (bcrIsValidHex(hex)) fetch("https://discord.com/api/v9/users/@me", { method: "PATCH", keepalive: true, headers: hdrs, body: JSON.stringify({ banner_color: hex }) }); }
-        } catch {}
-    }
+    if (clan) send("/clan", { identity_enabled: true, identity_guild_id: clan }, "PUT");
+    if (banner) send("", { banner_color: banner });
 }
-export const rsBeforeUnload = () => { if (!S.pluginActive) return; flushSave(); loadCloseConfigSync(); void applyOnCloseAll(); fireCloseKeepalive(); };
+export const rsBeforeUnload = () => {
+    if (!S.pluginActive) return;
+    flushSave();
+    try { const raw = localStorage.getItem(RS_CLOSE_LS); if (raw) setCloseConfig(JSON.parse(raw)); } catch {}
+    void applyOnCloseAll(); fireCloseKeepalive();
+};

@@ -6,16 +6,17 @@
 
 import { DataStore } from "@api/index";
 import { Button } from "@components/Button";
-import { openModal } from "@utils/modal";
 import definePlugin from "@utils/types";
 import { React } from "@webpack/common";
-import { rsBeforeUnload, startAllRotators, startAvatarNitroWatcher, startConsoleCleaner, startInvisibleWatcher, startNetGuard, startNitroWatcher, stopAllRotators, stopAvatarNitroWatcher, stopConsoleCleaner, stopInvisibleWatcher, stopNetGuard, stopNitroWatcher, wxStop } from "./engine";
+import { clearGlobalStop, rsBeforeUnload, saveCloseConfig, startAllRotators, startAvatarNitroWatcher, startConsoleCleaner, startInvisibleWatcher, startNetGuard, startNitroWatcher, stopAllRotators, stopAvatarNitroWatcher, stopConsoleCleaner, stopInvisibleWatcher, stopNetGuard, stopNitroWatcher } from "./engine";
 import { arGetActive, arLoad, arStartRotator, bcrStartRotator } from "./media";
 import { parseLegacyStatuses } from "./rotators";
 import { settings } from "./settings";
 import type { BcrStoreData, NickMode, StoreData } from "./shared";
-import { BCR_SK, RS_CLOSE_LS, RS_CLOSE_SK, S, SK, cancelEmit, clanRejected, clearSleepTimers, domTagCache, flushSave, saveDataNow, syncGuildsFromDiscord, uiSubscribers } from "./shared";
-import { RSHeaderButton, RSHeaderIcon, RSUserAreaButton, RotatorSuiteModal, injectCSS } from "./ui";
+import { BCR_SK, RS_CLOSE_SK, S, SK, cancelEmit, clanRejected, clearSleepTimers, domTagCache, flushSave, saveDataNow, setCloseConfig, syncGuildsFromDiscord, uiSubscribers } from "./shared";
+import { RSHeaderButton, RSHeaderIcon, RSUserAreaButton, injectCSS, openPanel } from "./ui";
+
+let startRun = 0;
 
 export default definePlugin({
     name: "Rotator Suite",
@@ -31,13 +32,11 @@ export default definePlugin({
         priority: 5
     },
     toolboxActions: {
-        "Open Rotator Suite"() {
-            openModal(props => <RotatorSuiteModal modalProps={props} />);
-        },
+        "Open Rotator Suite": openPanel,
     },
     settingsAboutComponent: () => (
         <div style={{ marginTop: 10 }}>
-            <Button variant="primary" onClick={() => openModal(props => <RotatorSuiteModal modalProps={props} />)}>
+            <Button variant="primary" onClick={openPanel}>
                 Open Rotator Suite Panel
             </Button>
             <div style={{ marginTop: 8, padding: "8px 12px", borderRadius: 8, background: "rgba(239,83,80,.08)", border: "1px solid rgba(239,83,80,.25)" }}>
@@ -47,21 +46,16 @@ export default definePlugin({
         </div>
     ),
     async start() {
+        const run = ++startRun;
         injectCSS();
         S.cachedToken = null; S.cachedGuildStore = null; S.cachedClanGuilds = []; S.lastClanFetch = 0;
-        S.statusLastVal = null; S.clanLastVal = null; S.bioLastVal = null; S.prLastVal = null;
         S.pluginActive = true;
         window.addEventListener("beforeunload", rsBeforeUnload);
         if (settings.store.stopOnInvisible || settings.store.noStartInvisible) startInvisibleWatcher();
-        const defaults: StoreData = {
-            createdAt: new Date().toISOString(), globalNicks: [], guilds: [], bioEntries: [],
-            pronounsList: "", statusEntries: [], statusPresets: [],
-            clanIds: [], statusSeqIdx: 0, clanSeqIdx: 0, bioSeqIdx: 0, prSeqIdx: 0,
-            globalNickEntries: [], globalNickSeqIdx: 0,
-            globalGuildPronouns: [],
-        };
-        const stored: StoreData = (await DataStore.get(SK)) ?? defaults;
-        S.storeCreatedAt = stored.createdAt ?? defaults.createdAt;
+        const [data, bcrStored, closeStored] = await Promise.all([DataStore.get<Partial<StoreData>>(SK), DataStore.get<Partial<BcrStoreData>>(BCR_SK), DataStore.get(RS_CLOSE_SK), arLoad()]);
+        if (run !== startRun) return;
+        const stored = data ?? {};
+        S.storeCreatedAt = stored.createdAt ?? new Date().toISOString();
         S.globalNicks = stored.globalNicks ?? [];
         S.guilds = (stored.guilds ?? []).map((g: any) => ({
             ...g,
@@ -78,48 +72,38 @@ export default definePlugin({
         }));
         S.bioEntries = stored.bioEntries ?? [];
         S.pronounsList = stored.pronounsList ?? "";
-        if (Array.isArray((stored as any).statusEntries)) {
-            S.statusEntries = (stored as any).statusEntries;
-        } else if (typeof (stored as any).statuses === "string") {
-            S.statusEntries = parseLegacyStatuses((stored as any).statuses);
+        if (Array.isArray(stored.statusEntries)) {
+            S.statusEntries = stored.statusEntries;
+        } else if (typeof stored.statuses === "string") {
+            S.statusEntries = parseLegacyStatuses(stored.statuses);
         }
-        S.statusPresets = Array.isArray((stored as any).statusPresets) ? (stored as any).statusPresets : [];
+        S.statusPresets = Array.isArray(stored.statusPresets) ? stored.statusPresets : [];
         S.clanIds = stored.clanIds ?? [];
-        S.clanServerNames = (stored as any).clanServerNames ?? {};
+        S.clanServerNames = stored.clanServerNames ?? {};
         S.statusSeqIdx = stored.statusSeqIdx ?? 0;
         S.clanSeqIdx = stored.clanSeqIdx ?? 0;
         S.bioSeqIdx = stored.bioSeqIdx ?? 0;
         S.prSeqIdx = stored.prSeqIdx ?? 0;
-        S.statusLastVal = (stored as any).statusLastVal ?? null;
-        S.clanLastVal = (stored as any).clanLastVal ?? null;
-        S.bioLastVal = (stored as any).bioLastVal ?? null;
-        S.prLastVal = (stored as any).prLastVal ?? null;
-        S.globalNickEntries = (stored as any).globalNickEntries ?? [];
-        S.globalNickSeqIdx = (stored as any).globalNickSeqIdx ?? 0;
-        S.globalNickLastVal = (stored as any).globalNickLastVal ?? null;
-        S.globalGuildPronouns = (stored as any).globalGuildPronouns ?? [];
+        S.statusLastVal = stored.statusLastVal ?? null;
+        S.clanLastVal = stored.clanLastVal ?? null;
+        S.bioLastVal = stored.bioLastVal ?? null;
+        S.prLastVal = stored.prLastVal ?? null;
+        S.globalNickEntries = stored.globalNickEntries ?? [];
+        S.globalNickSeqIdx = stored.globalNickSeqIdx ?? 0;
+        S.globalNickLastVal = stored.globalNickLastVal ?? null;
+        S.globalGuildPronouns = stored.globalGuildPronouns ?? [];
         syncGuildsFromDiscord();
-        await saveDataNow();
-        await arLoad();
-        if (settings.store.avatarEnabled && arGetActive().length && !S.wasInvisible) arStartRotator(false);
-        const bcrStored: BcrStoreData = (await DataStore.get(BCR_SK)) ?? { favorites: [], usedFavs: [], wasRunning: false, currentColor: null };
-        S.bcrFavorites = bcrStored.favorites ?? [];
-        S.bcrUsedFavs = bcrStored.usedFavs ?? [];
-        S.bcrCurrentColor = bcrStored.currentColor ?? null;
-        if ((bcrStored.wasRunning || settings.store.bannerEnabled) && !S.wasInvisible) bcrStartRotator(false);
-        const closeStored = (await DataStore.get(RS_CLOSE_SK)) ?? {};
-        S.closeStatusEnabled = closeStored.closeStatusEnabled ?? false;
-        S.closeStatusText = closeStored.closeStatusText ?? "";
-        S.closeStatusEmoji = closeStored.closeStatusEmoji ?? "";
-        S.closeStatusType = closeStored.closeStatusType ?? "auto";
-        S.closeClanEnabled = closeStored.closeClanEnabled ?? false;
-        S.closeClanId = closeStored.closeClanId ?? "";
-        S.closeBannerEnabled = closeStored.closeBannerEnabled ?? false;
-        S.closeBannerColor = closeStored.closeBannerColor ?? "#111214";
-        try { localStorage.setItem(RS_CLOSE_LS, JSON.stringify({ closeStatusEnabled: S.closeStatusEnabled, closeStatusText: S.closeStatusText, closeStatusEmoji: S.closeStatusEmoji, closeStatusType: S.closeStatusType, closeClanEnabled: S.closeClanEnabled, closeClanId: S.closeClanId, closeBannerEnabled: S.closeBannerEnabled, closeBannerColor: S.closeBannerColor })); } catch {}
+        void saveDataNow();
+        S.bcrFavorites = bcrStored?.favorites ?? [];
+        S.bcrUsedFavs = bcrStored?.usedFavs ?? [];
+        S.bcrCurrentColor = bcrStored?.currentColor ?? null;
+        setCloseConfig(closeStored);
+        saveCloseConfig();
         Vencord.Api.UserArea.addUserAreaButton("rotator-suite", () => <RSUserAreaButton />);
-        if (settings.store.autoStart) {
-            startAllRotators();
+        if (settings.store.autoStart) startAllRotators();
+        else if (!S.wasInvisible) {
+            if (settings.store.avatarEnabled && arGetActive().length) arStartRotator(false);
+            if (bcrStored?.wasRunning || settings.store.bannerEnabled) bcrStartRotator(false);
         }
         if (settings.store.bannerNitroCheck) startNitroWatcher();
         if (settings.store.avatarEnabled && settings.store.avatarNitroCheck) startAvatarNitroWatcher();
@@ -127,6 +111,7 @@ export default definePlugin({
         startConsoleCleaner();
     },
     stop() {
+        startRun++;
         flushSave();
         cancelEmit();
         S.pluginActive = false;
@@ -137,8 +122,8 @@ export default definePlugin({
         S.isManualStop = false; S.wasInvisible = false;
         domTagCache.clear();
         clanRejected.clear();
-        if (S.globalStopTimer) { clearTimeout(S.globalStopTimer); S.globalStopTimer = null; }
-        S.globalStopEndTime = null; S.cachedPresenceStore = null;
+        clearGlobalStop();
+        S.cachedPresenceStore = null;
         stopInvisibleWatcher();
         stopNitroWatcher();
         stopAvatarNitroWatcher();
@@ -148,11 +133,10 @@ export default definePlugin({
         clearSleepTimers();
         S.arAvatars = []; S.arSeqIndex = 0; S.arShuffleQueue = [];
         S.bcrFavorites = []; S.bcrUsedFavs = []; S.bcrRandomBatch = []; S.bcrSeqBatch = [];
-        S.bcrCachedHue = null; S.bcrGradientState = null; S.bcrMonoBaseHue = null;
-        S.bcrCurrentColor = null; S.bcrOnColorApplied = null;
+        S.bcrCachedHue = null; S.bcrGradientState = null;
+        S.bcrCurrentColor = null;
         Vencord.Api.UserArea.removeUserAreaButton("rotator-suite");
         document.getElementById("rs-css")?.remove();
-        wxStop();
         S.wxCache = null;
         delete (window as any).__rsWx;
         for (const fn of uiSubscribers) { try { fn(); } catch {} }

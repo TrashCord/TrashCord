@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { Button } from "@components/Button";
 import { React, TextInput, UserStore } from "@webpack/common";
-import { saveCloseConfig, wxBuildText, wxFetch, wxStart, wxStop } from "./engine";
-import { parseDiscordEmoji, resolvePreviewField, scheduleBioLoop, scheduleClanLoop, scheduleGlobalNickLoop, schedulePronounsLoop, scheduleStatusLoop, stopBioTimer, stopClanTimer, stopGlobalNickTimer, stopPronounsTimer, stopStatusTimer } from "./rotators";
+import { saveCloseConfig, wxApply, wxBuildText, wxFetch, wxStart, wxStop } from "./engine";
+import { bioLoop, clanLoop, globalNickLoop, isEvalEntry, parseDiscordEmoji, pronounsLoop, resolvePreviewField, statusLoop } from "./rotators";
 import { colorFor, getAvatarUrl, getEmojiUrl, guildTag, minutesToMs, msToLabel, parseList, reorder, settings } from "./settings";
 import type { StatusEntry, StatusPreset, StatusType } from "./shared";
-import { ACT, C, EVAL_SNIPPETS, EVAL_TOKENS, INACT, S, STATUS_OPTIONS, clanRejected, domTagCache, getDiscordGuilds, getGuildStore, saveData } from "./shared";
-import { Collapse, ConfirmBox, PanelInterval, PanelToggle, SectionHeader, useDrag } from "./ui";
+import { ACT, C, EVAL_SNIPPETS, EVAL_TOKENS, INACT, RS_EVAL, S, STATUS_OPTIONS, clanRejected, commit, domTagCache, emitNow, getGuildStore } from "./shared";
+import { AddRow, Collapse, ConfirmBox, EditInput, PanelInterval, PanelToggle, SectionHeader, StringList, useDrag, useMore } from "./ui";
 
 export function EvalSnippetPanel({ setDraft }: { setDraft: (v: string) => void }) {
     const [cat, setCat] = React.useState(0);
@@ -103,21 +102,19 @@ export function EvalSnippetPanel({ setDraft }: { setDraft: (v: string) => void }
 export function StatusLivePreview({ entry, statusType }: { entry: Pick<StatusEntry, "emojiId" | "emojiName" | "animated" | "text">; statusType: StatusType }) {
     const user = UserStore.getCurrentUser() as any;
     const dot = STATUS_OPTIONS.find(s => s.value === statusType)?.color ?? "#23a55a";
-    const isEvalText = !!entry.text?.startsWith("eval ");
-    const isEvalEmoji = !entry.emojiId && !!entry.emojiName?.startsWith("eval ");
-    const [live, setLive] = React.useState<{ text: string; emojiName: string | null; err: boolean }>({ text: entry.text ?? "", emojiName: entry.emojiName ?? null, err: false });
+    const isEvalText = !!entry.text?.startsWith(RS_EVAL);
+    const isEvalEmoji = !entry.emojiId && !!entry.emojiName?.startsWith(RS_EVAL);
+    const [evaluated, setEvaluated] = React.useState<{ text: string; emojiName: string | null; err: boolean } | null>(null);
+    const live = evaluated ?? { text: entry.text ?? "", emojiName: entry.emojiName, err: false };
     React.useEffect(() => {
-        if (!isEvalText && !isEvalEmoji) {
-            setLive({ text: entry.text ?? "", emojiName: entry.emojiName ?? null, err: false });
-            return;
-        }
+        if (!isEvalText && !isEvalEmoji) return setEvaluated(null);
         let alive = true;
         const run = async () => {
             const [t, en] = await Promise.all([
                 isEvalText ? resolvePreviewField(entry.text!) : Promise.resolve({ out: entry.text ?? "", err: false }),
                 isEvalEmoji ? resolvePreviewField(entry.emojiName!) : Promise.resolve({ out: entry.emojiName ?? null, err: false }),
             ]);
-            if (alive) setLive({ text: t.out, emojiName: en.out, err: t.err || en.err });
+            if (alive) setEvaluated({ text: t.out, emojiName: en.out, err: t.err || en.err });
         };
         run();
         const id = setInterval(run, 1000);
@@ -183,20 +180,20 @@ export function ClearAfterSelector({ value, onChange }: { value: number; onChang
         </div>
     );
 }
-export function StatusRunModeSelector({ presets, forceUpdate }: { presets: StatusPreset[]; forceUpdate: () => void }) {
+export function StatusRunModeSelector({ presets }: { presets: StatusPreset[] }) {
     const mode = settings.store.statusRunMode as "all" | "presets" | "none";
     const getSel = (): string[] => { try { return JSON.parse(settings.store.statusSelectedPresets || "[]"); } catch { return []; } };
-    const setSel = (v: string[]) => { settings.store.statusSelectedPresets = JSON.stringify(v); forceUpdate(); };
+    const setSel = (v: string[]) => { settings.store.statusSelectedPresets = JSON.stringify(v); emitNow(); };
     const selected = getSel();
     const setMode = (m: "all" | "presets" | "none") => {
         settings.store.statusRunMode = m;
-        if (S.pluginActive) { stopStatusTimer(); if (settings.store.statusEnabled && m !== "none" && !settings.store.globalSync) scheduleStatusLoop(); }
-        forceUpdate();
+        statusLoop.restart();
+        emitNow();
     };
     const togglePreset = (name: string) => {
         const next = selected.includes(name) ? selected.filter(x => x !== name) : [...selected, name];
         setSel(next);
-        if (S.pluginActive && settings.store.statusEnabled && !settings.store.globalSync) { stopStatusTimer(); scheduleStatusLoop(); }
+        statusLoop.restart();
     };
     const MODES: { key: "all" | "presets" | "none"; label: string; cls: string; hint: string }[] = [
         { key: "all", label: "All Entries", cls: "active-all", hint: "Cycle through every status entry regardless of preset" },
@@ -253,23 +250,23 @@ export function StatusRunModeSelector({ presets, forceUpdate }: { presets: Statu
         </div>
     );
 }
-export function OnCloseStatusPanel({ forceUpdate }: { forceUpdate: () => void }) {
+export function OnCloseStatusPanel() {
     const [enabled, setEnabled] = React.useState(S.closeStatusEnabled);
     const [text, setText] = React.useState(S.closeStatusText);
     const [emoji, setEmoji] = React.useState(S.closeStatusEmoji);
     const [type, setType] = React.useState<StatusType>(S.closeStatusType);
     const save = () => {
         S.closeStatusText = text.trim(); S.closeStatusEmoji = emoji.trim(); S.closeStatusType = type;
-        void saveCloseConfig(); forceUpdate();
+        saveCloseConfig(); emitNow();
     };
     return (
         <div>
             <PanelToggle label="On-Close Status" description="Apply a fixed status when Discord closes (beforeunload - not fired on crash/kill)"
                 value={enabled} color="#64b5f6"
-                onChange={v => { S.closeStatusEnabled = v; setEnabled(v); void saveCloseConfig(); forceUpdate(); }} />
+                onChange={v => { S.closeStatusEnabled = v; setEnabled(v); saveCloseConfig(); }} />
             {enabled && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, padding: "7px 10px", border: "1px solid rgba(100,181,246,.2)", borderRadius: 7, background: "rgba(10,20,50,.5)", marginTop: 3 }}>
-                    <StatusTypeSelector value={type} onChange={v => { setType(v); S.closeStatusType = v; void saveCloseConfig(); }} />
+                    <StatusTypeSelector value={type} onChange={v => { setType(v); S.closeStatusType = v; saveCloseConfig(); }} />
                     <div style={{ display: "flex", gap: 6 }}>
                         <input value={emoji} onChange={e => setEmoji(e.target.value)} onBlur={save}
                             placeholder="Emoji (opt.)"
@@ -287,8 +284,8 @@ export function OnCloseStatusPanel({ forceUpdate }: { forceUpdate: () => void })
         </div>
     );
 }
-export function WeatherPanel({ forceUpdate }: { forceUpdate: () => void }) {
-    const s = settings.store as any;
+export function WeatherPanel() {
+    const s = settings.store;
     const [city, setCity] = React.useState<string>(s.weatherCity ?? "");
     const [template, setTemplate] = React.useState<string>(s.weatherTemplate ?? "{emoji} {temp} · {city}");
     const [fetching, setFetching] = React.useState(false);
@@ -299,15 +296,12 @@ export function WeatherPanel({ forceUpdate }: { forceUpdate: () => void }) {
         const c = city.trim(); if (!c) return;
         setFetching(true);
         const r = await wxFetch(c);
-        if (r) {
-            S.wxCache = r;
-            (window as any).__rsWx = { emoji: r.emoji, tempC: r.tempC, tempF: r.tempF, city: r.city, condition: r.condition };
-        }
-        setFetching(false); forceUpdate();
+        if (r) wxApply(r);
+        setFetching(false); emitNow();
     };
     const toggleUnit = () => {
         const next = localUnit === "C" ? "F" : "C";
-        s.weatherUnit = next; setLocalUnit(next); forceUpdate();
+        s.weatherUnit = next; setLocalUnit(next); emitNow();
     };
     const rowStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 6, margin: "5px 0" };
     const inputBase: React.CSSProperties = { background: "rgba(10,0,30,.7)", border: "1px solid rgba(100,181,246,.3)", borderRadius: 5, color: "#f0eaff", fontSize: 11, padding: "3px 7px", outline: "none" };
@@ -316,7 +310,7 @@ export function WeatherPanel({ forceUpdate }: { forceUpdate: () => void }) {
         <div style={{ border: "1px solid rgba(100,181,246,.28)", borderRadius: 9, padding: "9px 11px", marginTop: 6, background: "rgba(10,20,50,.45)" }}>
             <PanelToggle label="Keep weather updated" description="Keep weather data cached - enables window.__rsWx in eval snippets"
                 value={s.weatherEnabled} color="#64b5f6"
-                onChange={v => { s.weatherEnabled = v; if (v) wxStart(); else wxStop(); forceUpdate(); }} />
+                onChange={v => { s.weatherEnabled = v; if (v) wxStart(); else wxStop(); }} />
             <div style={rowStyle}>
                 <input value={city} onChange={e => setCity(e.target.value)}
                     onBlur={() => { s.weatherCity = city.trim(); }}
@@ -332,7 +326,7 @@ export function WeatherPanel({ forceUpdate }: { forceUpdate: () => void }) {
             <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "4px 0" }}>
                 <span style={{ fontSize: 11, color: "#757575", flexShrink: 0 }}>Refresh every</span>
                 <input type="number" defaultValue={s.weatherIntervalMin ?? 15}
-                    onBlur={(e: React.FocusEvent<HTMLInputElement>) => { s.weatherIntervalMin = Math.max(1, parseInt(e.target.value) || 15); if (S.pluginActive && s.weatherEnabled) wxStart(); }}
+                    onBlur={(e: React.FocusEvent<HTMLInputElement>) => { s.weatherIntervalMin = Math.max(1, parseInt(e.target.value) || 15); wxStart(); }}
                     style={{ ...inputBase, width: 52, textAlign: "center", fontFamily: "monospace" }} />
                 <span style={{ fontSize: 11, color: "#757575" }}>min</span>
             </div>
@@ -345,7 +339,7 @@ export function WeatherPanel({ forceUpdate }: { forceUpdate: () => void }) {
             <div style={{ borderTop: "1px solid rgba(100,181,246,.15)", marginTop: 8, paddingTop: 8 }}>
                 <PanelToggle label="Standalone Weather Status" description="Set Discord status directly from weather (independent from rotator)"
                     value={s.weatherStandaloneEnabled} color="#4fc3f7" compact
-                    onChange={v => { s.weatherStandaloneEnabled = v; forceUpdate(); }} />
+                    onChange={v => { s.weatherStandaloneEnabled = v; }} />
                 {s.weatherStandaloneEnabled && (
                     <div style={{ marginTop: 5, display: "flex", flexDirection: "column", gap: 5 }}>
                         <div style={{ fontSize: 10, color: "#9e9e9e" }}>
@@ -382,83 +376,125 @@ export function PresetClearAfterRow({ preset, currentMs, onApply }: { preset: St
         </div>
     );
 }
-export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
+function PresetSelect({ value, onChange, none, style }: { value: string; onChange: (id: string) => void; none: string; style?: React.CSSProperties }) {
+    return (
+        <select value={value} onChange={e => onChange(e.target.value)}
+            style={{ background: "rgba(10,0,30,.7)", border: "1px solid rgba(124,77,255,.3)", borderRadius: 6, color: "#f0eaff", fontSize: 11, padding: "2px 6px", outline: "none", ...style }}>
+            <option value="">{none}</option>
+            {S.statusPresets.map(p => <option key={p.id} value={p.id} style={{ color: "#000" }}>{p.name}</option>)}
+        </select>
+    );
+}
+const presetName = (id: string) => S.statusPresets.find(p => p.id === id)?.name;
+function StatusComposer({ editing }: { editing: StatusEntry | null }) {
     const [draft, setDraft] = React.useState("");
-    const [draftStatusType, setDraftStatusType] = React.useState<StatusType>("online");
-    const [draftPreset, setDraftPreset] = React.useState("");
-    const [draftClearAfter, setDraftClearAfter] = React.useState(0);
-    const [newPresetName, setNewPresetName] = React.useState("");
+    const [type, setType] = React.useState<StatusType>("online");
+    const [preset, setPreset] = React.useState("");
+    const [clearAfter, setClearAfter] = React.useState(0);
+    function add() {
+        const parsed = parseDiscordEmoji(draft.trim());
+        if (!parsed.text && !parsed.emojiId && !parsed.emojiName) return;
+        S.statusEntries = [...S.statusEntries, { ...parsed, status: type, preset: presetName(preset), clearAfter: clearAfter || undefined }];
+        S.statusSeqIdx = 0; S.statusLastVal = null;
+        setDraft(""); setPreset(""); setClearAfter(0); commit();
+    }
+    return (
+        <>
+            <StatusLivePreview entry={editing ?? parseDiscordEmoji(draft)} statusType={editing ? editing.status ?? "online" : type} />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                <span style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase" as const, letterSpacing: ".8px", color: C.status }}>Add Status</span>
+            </div>
+            <textarea className="rs-status-draft" value={draft} onChange={e => setDraft(e.target.value)}
+                placeholder="Status text... or Discord emoji <:name:id> + text" rows={2}
+                onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter") { e.preventDefault(); if (e.ctrlKey) add(); } }} />
+            <Collapse title="⚡ Eval prefix - dynamic JS" color="#faa61a">
+                <div style={{ userSelect: "text" as const }}>
+                    <div style={{ fontSize: 10, color: "#9e9e9e", marginBottom: 5 }}>
+                        Prefix with <span style={{ fontFamily: "monospace", background: "rgba(255,167,38,.2)", padding: "0px 5px", borderRadius: 3, color: "#ffd580", userSelect: "all" as const, letterSpacing: 1 }}>eval&nbsp;</span> to evaluate JS live. Click snippet to insert:
+                    </div>
+                    <EvalSnippetPanel setDraft={setDraft} />
+                </div>
+            </Collapse>
+            <StatusTypeSelector value={type} onChange={setType} />
+            <ClearAfterSelector value={clearAfter} onChange={setClearAfter} />
+            {S.statusPresets.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
+                    <span style={{ fontSize: 11, color: C.hint }}>Preset:</span>
+                    <PresetSelect value={preset} onChange={setPreset} none="- none -" style={{ flex: 1 }} />
+                </div>
+            )}
+            <div style={{ marginBottom: 8 }}>
+                <button className="rs-btn" style={{ background: C.status }} onClick={add}>+ Add</button>
+            </div>
+        </>
+    );
+}
+function StatusEditor({ entry, onDone }: { entry: StatusEntry; onDone: () => void }) {
+    const [text, setText] = React.useState(() => `${entry.emojiId ? `<${entry.animated ? "a" : ""}:${entry.emojiName}:${entry.emojiId}>` : entry.emojiName ?? ""} ${entry.text}`.trim());
+    const [type, setType] = React.useState<StatusType>(entry.status ?? "online");
+    const [preset, setPreset] = React.useState(S.statusPresets.find(p => p.name === entry.preset)?.id ?? "");
+    const [clearAfter, setClearAfter] = React.useState(entry.clearAfter ?? 0);
+    const save = () => {
+        const v = text.trim();
+        if (v) S.statusEntries = S.statusEntries.map(e => e === entry ? { ...parseDiscordEmoji(v), status: type, preset: presetName(preset), clearAfter: clearAfter || undefined } : e);
+        onDone(); commit();
+    };
+    return (
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 3 }}>
+            <input autoFocus className="rs-item-input" value={text} onChange={e => setText(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter") save(); if (e.key === "Escape") onDone(); }} />
+            <StatusTypeSelector value={type} onChange={setType} />
+            <ClearAfterSelector value={clearAfter} onChange={setClearAfter} />
+            {S.statusPresets.length > 0 && <PresetSelect value={preset} onChange={setPreset} none="- no preset -" style={{ borderRadius: 5, padding: "2px 5px" }} />}
+            <div style={{ display: "flex", gap: 4 }}>
+                <button className="rs-btn" style={{ background: C.status, fontSize: 11, padding: "2px 9px" }} onClick={save}>✓ Save</button>
+                <button className="rs-btn" style={{ background: "rgba(100,80,140,.35)", fontSize: 11, padding: "2px 9px" }} onClick={onDone}>✕</button>
+            </div>
+        </div>
+    );
+}
+export function StatusTab() {
     const [editIdx, setEditIdx] = React.useState<number | null>(null);
-    const [editText, setEditText] = React.useState("");
-    const [editStatusType, setEditStatusType] = React.useState<StatusType>("online");
-    const [editPreset, setEditPreset] = React.useState("");
-    const [editClearAfter, setEditClearAfter] = React.useState(0);
     const [confirm, setConfirm] = React.useState(false);
     const [filterPreset, setFilterPreset] = React.useState<string | null>(null);
     const [presetEditIdx, setPresetEditIdx] = React.useState<number | null>(null);
-    const [presetEditVal, setPresetEditVal] = React.useState("");
     const [presetDelConfirm, setPresetDelConfirm] = React.useState<string | null>(null);
     const list = S.statusEntries;
     const presets = S.statusPresets;
     const filteredList = filterPreset ? list.filter(e => e.preset === filterPreset) : list;
-    const previewEntry = editIdx !== null && list[editIdx] ? list[editIdx] : parseDiscordEmoji(draft);
-    const previewStatus = editIdx !== null && list[editIdx] ? (list[editIdx].status ?? "online") : draftStatusType;
+    const { limit, onScroll } = useMore(filteredList.length);
     const { props: dProps, cls } = useDrag((f, t) => {
         const realF = list.indexOf(filteredList[f]);
         const realT = list.indexOf(filteredList[t]);
         if (realF !== -1 && realT !== -1) {
             S.statusEntries = reorder(list, realF, realT);
             S.statusSeqIdx = 0; S.statusLastVal = null;
-            saveData(); forceUpdate();
+            commit();
         }
     });
     const { props: presetDProps, cls: presetCls } = useDrag((f, t) => {
         S.statusPresets = reorder(presets, f, t);
-        saveData(); forceUpdate();
+        commit();
     });
-    function add() {
-        const v = draft.trim(); if (!v) return;
-        const parsed = parseDiscordEmoji(v);
-        if (!parsed.text && !parsed.emojiId && !parsed.emojiName) return;
-        S.statusEntries = [...list, { ...parsed, status: draftStatusType, preset: draftPreset.trim() || undefined, clearAfter: draftClearAfter || undefined }];
-        S.statusSeqIdx = 0; S.statusLastVal = null;
-        saveData(); setDraft(""); setDraftPreset(""); setDraftClearAfter(0); forceUpdate();
-    }
     function remove(i: number) {
         S.statusEntries = list.filter((_, j) => j !== i);
         S.statusSeqIdx = 0; S.statusLastVal = null;
-        saveData(); forceUpdate();
+        commit();
     }
-    function startEdit(i: number) {
-        const e = list[i];
-        const raw = e.emojiId
-            ? `<${e.animated ? "a" : ""}:${e.emojiName}:${e.emojiId}> ${e.text}`
-            : e.emojiName ? `${e.emojiName} ${e.text}` : e.text;
-        setEditIdx(i); setEditText(raw.trim()); setEditStatusType(e.status ?? "online"); setEditPreset(e.preset ?? ""); setEditClearAfter(e.clearAfter ?? 0);
-    }
-    function saveEdit(i: number) {
-        const v = editText.trim(); if (!v) { setEditIdx(null); return; }
-        const parsed = parseDiscordEmoji(v);
-        const updated = [...list];
-        updated[i] = { ...parsed, status: editStatusType, preset: editPreset.trim() || undefined, clearAfter: editClearAfter || undefined };
-        S.statusEntries = updated; saveData(); setEditIdx(null); forceUpdate();
-    }
-    function addPreset() {
-        const name = newPresetName.trim(); if (!name) return;
-        if (S.statusPresets.some(p => p.name.toLowerCase() === name.toLowerCase())) return;
+    function addPreset(name: string) {
+        if (S.statusPresets.some(p => p.name.toLowerCase() === name.toLowerCase())) return false;
         S.statusPresets = [...S.statusPresets, { id: Date.now().toString(), name }];
-        setNewPresetName(""); saveData(); forceUpdate();
+        commit();
     }
     function removePreset(id: string) {
         const pName = presets.find(p => p.id === id)?.name;
         S.statusPresets = presets.filter(p => p.id !== id);
         if (pName) S.statusEntries = list.map(e => e.preset === pName ? { ...e, preset: undefined } : e);
         if (filterPreset === pName) setFilterPreset(null);
-        saveData(); forceUpdate();
+        commit();
     }
-    function renamePreset(i: number) {
+    function renamePreset(i: number, name: string) {
         const old = presets[i];
-        const name = presetEditVal.trim();
         setPresetEditIdx(null);
         if (!old || !name || name === old.name) return;
         if (presets.some((p, j) => j !== i && p.name.toLowerCase() === name.toLowerCase())) return;
@@ -469,61 +505,31 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
             if (sel.includes(old.name)) settings.store.statusSelectedPresets = JSON.stringify(sel.map(s => s === old.name ? name : s));
         } catch {}
         if (filterPreset === old.name) setFilterPreset(name);
-        if (draftPreset === old.name) setDraftPreset(name);
-        if (editPreset === old.name) setEditPreset(name);
-        saveData(); forceUpdate();
+        commit();
     }
     function applyPresetClearAfter(presetName: string, ms: number) {
         S.statusEntries = list.map(e => e.preset === presetName ? { ...e, clearAfter: ms || undefined } : e);
-        saveData(); forceUpdate();
+        commit();
     }
     return (
         <div>
             <div className="rs-settings-panel">
                 <PanelToggle label="Enabled" description="Automatically cycle your Discord custom status" value={settings.store.statusEnabled} color={C.status}
-                    onChange={v => { settings.store.statusEnabled = v; if (S.pluginActive) { stopStatusTimer(); if (v && !settings.store.globalSync) scheduleStatusLoop(); } }} />
+                    onChange={v => { settings.store.statusEnabled = v; statusLoop.restart(); }} />
                 <PanelToggle label="Randomize" description="Pick randomly instead of cycling in order" value={settings.store.statusRandomize} color={C.status}
                     onChange={v => { settings.store.statusRandomize = v; }} />
                 <PanelInterval label="Interval" description="Seconds between status changes (ignored when Master Sync is ON)"
                     storeKey="statusIntervalSeconds" disabled={settings.store.globalSync}
-                    onApply={() => { if (S.pluginActive && settings.store.statusEnabled && !settings.store.globalSync) { stopStatusTimer(); scheduleStatusLoop(); } }} />
+                    onApply={statusLoop.restart} />
                 <div className="rs-divider" style={{ margin: "6px 0" }} />
-                <StatusRunModeSelector presets={S.statusPresets} forceUpdate={forceUpdate} />
+                <StatusRunModeSelector presets={S.statusPresets} />
                 <div className="rs-divider" style={{ margin: "6px 0" }} />
-                <OnCloseStatusPanel forceUpdate={forceUpdate} />
+                <OnCloseStatusPanel />
             </div>
             <div className="rs-divider" style={{ margin: "8px 0" }} />
-            <Collapse title="🌤 Weather integration" color="#64b5f6"><WeatherPanel forceUpdate={forceUpdate} /></Collapse>
+            <Collapse title="🌤 Weather integration" color="#64b5f6"><WeatherPanel /></Collapse>
             <div className="rs-divider" style={{ margin: "8px 0" }} />
-            <StatusLivePreview entry={previewEntry} statusType={previewStatus} />
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                <span style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase" as const, letterSpacing: ".8px", color: C.status }}>Add Status</span>
-            </div>
-            <textarea className="rs-status-draft" value={draft} onChange={e => setDraft(e.target.value)}
-                placeholder="Status text... or Discord emoji <:name:id> + text" rows={2}
-                onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter") { e.preventDefault(); if (e.ctrlKey) add(); } }} />
-            <Collapse title="⚡ Eval prefix - dynamic JS" color="#faa61a">
-<div style={{ userSelect: "text" as const }}>
-                <div style={{ fontSize: 10, color: "#9e9e9e", marginBottom: 5 }}>
-                    Prefix with <span style={{ fontFamily: "monospace", background: "rgba(255,167,38,.2)", padding: "0px 5px", borderRadius: 3, color: "#ffd580", userSelect: "all" as const, letterSpacing: 1 }}>eval&nbsp;</span> to evaluate JS live. Click snippet to insert:
-                </div>
-                <EvalSnippetPanel setDraft={setDraft} />
-            </div></Collapse>
-            <StatusTypeSelector value={draftStatusType} onChange={setDraftStatusType} />
-            <ClearAfterSelector value={draftClearAfter} onChange={setDraftClearAfter} />
-            {presets.length > 0 && (
-                <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
-                    <span style={{ fontSize: 11, color: C.hint }}>Preset:</span>
-                    <select value={draftPreset} onChange={e => setDraftPreset(e.target.value)}
-                        style={{ flex: 1, background: "rgba(10,0,30,.7)", border: "1px solid rgba(124,77,255,.3)", borderRadius: 6, color: "#f0eaff", fontSize: 11, padding: "2px 6px", outline: "none" }}>
-                        <option value="">- none -</option>
-                        {presets.map(p => <option key={p.id} value={p.name} style={{ color: "#000" }}>{p.name}</option>)}
-                    </select>
-                </div>
-            )}
-            <div style={{ marginBottom: 8 }}>
-                <button className="rs-btn" style={{ background: C.status }} onClick={add}>+ Add</button>
-            </div>
+            <StatusComposer editing={editIdx === null ? null : list[editIdx] ?? null} />
             <div className="rs-divider" />
             <Collapse title="Preset groups" color={C.status} badge={presets.length}>
             <div className="rs-hint" style={{ marginBottom: 5 }}>
@@ -545,18 +551,15 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
                             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                                 <span className="rs-drag">⠿</span>
                                 {presetEditIdx === i ? (
-                                    <input autoFocus className="rs-item-input" maxLength={32} value={presetEditVal}
-                                        onChange={e => setPresetEditVal(e.target.value)}
-                                        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") renamePreset(i); if (e.key === "Escape") setPresetEditIdx(null); }}
-                                        onBlur={() => renamePreset(i)} />
+                                    <EditInput value={p.name} max={32} onSave={v => renamePreset(i, v)} onCancel={() => setPresetEditIdx(null)} />
                                 ) : (
                                     <span className="rs-preset-tag" style={{ cursor: "pointer", flex: 1, opacity: filterPreset === p.name ? 1 : .6 }}
                                         onClick={() => setFilterPreset(filterPreset === p.name ? null : p.name)}
-                                        onDoubleClick={() => { setPresetEditIdx(i); setPresetEditVal(p.name); }}>
+                                        onDoubleClick={() => setPresetEditIdx(i)}>
                                         {p.name} ({cnt})
                                     </span>
                                 )}
-                                <button className="rs-edit-btn" onClick={() => { setPresetEditIdx(i); setPresetEditVal(p.name); }} title="Rename preset">&#9998;</button>
+                                <button className="rs-edit-btn" onClick={() => setPresetEditIdx(i)} title="Rename preset">&#9998;</button>
                                 <button className="rs-del-btn" onClick={() => setPresetDelConfirm(p.id)} title="Delete preset">✕</button>
                             </div>
                             {presetDelConfirm === p.id
@@ -566,11 +569,7 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
                     );
                 })}
             </div>
-            <div className="rs-add-preset-row">
-                <TextInput value={newPresetName} onChange={setNewPresetName} placeholder="New preset name..."
-                    onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") addPreset(); }} />
-                <Button size="small" variant="primary" onClick={addPreset} className="rs-btn-sm">+ Preset</Button>
-            </div>
+            <AddRow className="rs-add-preset-row" placeholder="New preset name..." label="+ Preset" onAdd={addPreset} />
             </Collapse>
             <div className="rs-divider" style={{ margin: "8px 0" }} />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
@@ -583,8 +582,8 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
                 </div>
             </div>
             {filteredList.length === 0 && <div className="rs-empty">No entries yet. Add one above.</div>}
-            <div style={{ maxHeight: 280, overflowY: "auto", paddingRight: 2 }}>
-            {filteredList.map((entry, fi) => {
+            <div style={{ maxHeight: 280, overflowY: "auto", paddingRight: 2 }} onScroll={onScroll}>
+            {filteredList.slice(0, limit).map((entry, fi) => {
                 const i = list.indexOf(entry);
                 const isEdit = editIdx === i;
                 const dot = STATUS_OPTIONS.find(s => s.value === (entry.status ?? "online"))?.color ?? "#23a55a";
@@ -597,30 +596,13 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
                                 ? <span className="rs-item-icon">{entry.emojiName}</span>
                                 : null}
                         {isEdit ? (
-                            <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 3 }}>
-                                <input autoFocus className="rs-item-input" value={editText}
-                                    onChange={e => setEditText(e.target.value)}
-                                    onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") saveEdit(i); if (e.key === "Escape") setEditIdx(null); }} />
-                                <StatusTypeSelector value={editStatusType} onChange={setEditStatusType} />
-                                <ClearAfterSelector value={editClearAfter} onChange={setEditClearAfter} />
-                                {presets.length > 0 && (
-                                    <select value={editPreset} onChange={e => setEditPreset(e.target.value)}
-                                        style={{ background: "rgba(10,0,30,.7)", border: "1px solid rgba(124,77,255,.3)", borderRadius: 5, color: "#f0eaff", fontSize: 11, padding: "2px 5px", outline: "none" }}>
-                                        <option value="">- no preset -</option>
-                                        {presets.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
-                                    </select>
-                                )}
-                                <div style={{ display: "flex", gap: 4 }}>
-                                    <button className="rs-btn" style={{ background: C.status, fontSize: 11, padding: "2px 9px" }} onClick={() => saveEdit(i)}>✓ Save</button>
-                                    <button className="rs-btn" style={{ background: "rgba(100,80,140,.35)", fontSize: 11, padding: "2px 9px" }} onClick={() => setEditIdx(null)}>✕</button>
-                                </div>
-                            </div>
+                            <StatusEditor key={i} entry={entry} onDone={() => setEditIdx(null)} />
                         ) : (
                             <>
-                                <span className="rs-item-text" style={{ flex: 1 }} onClick={() => startEdit(i)}>
+                                <span className="rs-item-text" style={{ flex: 1 }} onClick={() => setEditIdx(i)}>
                                     {entry.text || <em style={{ color: "#8174a3" }}>(emoji only)</em>}
                                 </span>
-                                {(entry.text?.startsWith("eval ") || entry.emojiName?.startsWith("eval ")) && (
+                                {isEvalEntry(entry) && (
                                     <span style={{ fontSize: 9, padding: "1px 5px", borderRadius: 6, background: "rgba(255,167,38,.15)", color: "#ffa726", fontWeight: 800, border: "1px solid rgba(255,167,38,.3)", flexShrink: 0 }}>EVAL</span>
                                 )}
                                 <span className="rs-entry-status-dot" style={{ background: dot }} title={entry.status ?? "online"} />
@@ -637,20 +619,21 @@ export function StatusTab({ forceUpdate }: { forceUpdate: () => void }) {
                 );
             })}
             </div>
-            {confirm && <ConfirmBox msg="Delete all status entries?" onConfirm={() => { S.statusEntries = []; S.statusSeqIdx = 0; S.statusLastVal = null; saveData(); forceUpdate(); setConfirm(false); }} onCancel={() => setConfirm(false)} />}
+            {confirm && <ConfirmBox msg="Delete all status entries?" onConfirm={() => { S.statusEntries = []; S.statusSeqIdx = 0; S.statusLastVal = null; commit(); setConfirm(false); }} onCancel={() => setConfirm(false)} />}
             <div className="rs-hint" style={{ marginTop: 6 }}>
                 Ctrl+Enter to add · Drag ⠿ to reorder · Click text to rename · <b style={{ color: settings.store.statusEnabled ? C.enabled : "#757575" }}>{settings.store.statusEnabled ? "Enabled" : "Disabled"}</b>, swapping status text every <b style={{ color: C.data }}>{settings.store.statusIntervalSeconds}s</b> {settings.store.statusRandomize ? <>in <b style={{ color: "#ab47bc" }}>random</b> order</> : <>in <b style={{ color: "#ab47bc" }}>sequential</b> order</>}. The blue badge on an entry is its own auto-clear timer (wipes that one status after N minutes); the "Auto-clear all" box on a preset sets that timer for every entry in the group at once.
             </div>
         </div>
     );
 }
-export function OnCloseClanPanel({ forceUpdate }: { forceUpdate: () => void }) {
+const CLAN_ID_RE = /^\d{17,20}$/;
+export function OnCloseClanPanel() {
     const [enabled, setEnabled] = React.useState(S.closeClanEnabled);
     const [id, setId] = React.useState(S.closeClanId);
-    const save = () => { S.closeClanId = id.trim(); void saveCloseConfig(); forceUpdate(); };
+    const save = () => { S.closeClanId = id.trim(); saveCloseConfig(); emitNow(); };
     const resolved = React.useMemo((): { name: string; tag: string | null } | null => {
         const v = id.trim();
-        if (!/^\d{17,20}$/.test(v)) return null;
+        if (!CLAN_ID_RE.test(v)) return null;
         try {
             updateDomTagCache();
             const gs = getGuildStore()?.getGuilds?.() ?? {};
@@ -669,7 +652,7 @@ export function OnCloseClanPanel({ forceUpdate }: { forceUpdate: () => void }) {
         <div>
             <PanelToggle label="On-Close Clan" description="Switch to a specific clan server when Discord closes (beforeunload - not fired on crash/kill)"
                 value={enabled} color={C.clan}
-                onChange={v => { S.closeClanEnabled = v; setEnabled(v); void saveCloseConfig(); forceUpdate(); }} />
+                onChange={v => { S.closeClanEnabled = v; setEnabled(v); saveCloseConfig(); }} />
             {enabled && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, padding: "7px 10px", border: `1px solid ${C.clan}33`, borderRadius: 7, background: "rgba(10,20,50,.5)", marginTop: 3 }}>
                     <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -679,7 +662,7 @@ export function OnCloseClanPanel({ forceUpdate }: { forceUpdate: () => void }) {
                             placeholder="Server ID (17-20 digits)..."
                             style={{ flex: 1, background: "rgba(10,0,30,.7)", border: `1px solid ${C.clan}44`, borderRadius: 5, color: "#f0eaff", fontSize: 11, padding: "3px 7px", outline: "none", fontFamily: "monospace" }} />
                     </div>
-                    {id.trim() && !/^\d{17,20}$/.test(id.trim()) && (
+                    {id.trim() && !CLAN_ID_RE.test(id.trim()) && (
                         <div style={{ fontSize: 10, color: "#ef9a9a" }}>⚠ Invalid ID - must be 17-20 digits.</div>
                     )}
                     {resolved && (
@@ -692,7 +675,7 @@ export function OnCloseClanPanel({ forceUpdate }: { forceUpdate: () => void }) {
                             }
                         </div>
                     )}
-                    {id.trim() && /^\d{17,20}$/.test(id.trim()) && !resolved && (
+                    {id.trim() && CLAN_ID_RE.test(id.trim()) && !resolved && (
                         <div style={{ fontSize: 10, color: "#faa61a", opacity: .8 }}>⚠ Server not found in your guild list or cache.</div>
                     )}
                     <div style={{ fontSize: 10, color: C.hint, opacity: .7 }}>Paste the ID of the server whose clan badge you want to show upon closure.</div>
@@ -725,36 +708,32 @@ export function updateDomTagCache(): void {
         });
     } catch {}
 }
-export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
-    const [input, setInput] = React.useState("");
+export function ClanTab() {
     const [editIdx, setEditIdx] = React.useState<number | null>(null);
-    const [editVal, setEditVal] = React.useState("");
     const [confirm, setConfirm] = React.useState(false);
     const [showBrowser, setShowBrowser] = React.useState(false);
     const [browserFilter, setBrowserFilter] = React.useState("");
     const autoDetect = settings.store.clanAutoDetect;
-    const detected = autoDetect ? getDiscordGuilds() : [];
     const { props: dProps, cls } = useDrag((f, t) => {
         S.clanIds = reorder(S.clanIds, f, t); S.clanSeqIdx = 0; S.clanLastVal = null;
-        saveData(); forceUpdate();
+        commit();
     });
-    function add() {
-        const v = input.trim();
-        if (!v || !/^\d{17,20}$/.test(v) || S.clanIds.includes(v)) return;
-        clanRejected.delete(v);
-        const g = allDiscordGuilds.find(x => x.id === v);
-        if (g) S.clanServerNames[v] = { name: g.name, tag: g.tag };
-        S.clanIds = [...S.clanIds, v]; saveData(); setInput(""); forceUpdate();
+    function remember(id: string) {
+        clanRejected.delete(id);
+        const g = allDiscordGuilds.find(x => x.id === id);
+        if (g) S.clanServerNames[id] = { name: g.name, tag: g.tag };
     }
-    function remove(id: string) { clanRejected.delete(id); S.clanIds = S.clanIds.filter(c => c !== id); S.clanSeqIdx = 0; S.clanLastVal = null; saveData(); forceUpdate(); }
-    function saveEdit(i: number) {
-        const v = editVal.trim(); if (!v || !/^\d{17,20}$/.test(v)) { setEditIdx(null); return; }
-        const oldId = S.clanIds[i];
-        if (oldId !== v) { delete S.clanServerNames[oldId]; clanRejected.delete(oldId); }
-        clanRejected.delete(v);
-        const g = allDiscordGuilds.find(x => x.id === v);
-        if (g) S.clanServerNames[v] = { name: g.name, tag: g.tag };
-        const n = [...S.clanIds]; n[i] = v; S.clanIds = n; saveData(); setEditIdx(null); forceUpdate();
+    function add(id: string) {
+        if (!CLAN_ID_RE.test(id) || S.clanIds.includes(id)) return false;
+        remember(id); S.clanIds = [...S.clanIds, id]; commit();
+    }
+    function remove(id: string) { clanRejected.delete(id); S.clanIds = S.clanIds.filter(c => c !== id); S.clanSeqIdx = 0; S.clanLastVal = null; commit(); }
+    function saveEdit(i: number, id: string) {
+        setEditIdx(null);
+        const old = S.clanIds[i];
+        if (old === id || !CLAN_ID_RE.test(id)) return;
+        delete S.clanServerNames[old]; clanRejected.delete(old);
+        remember(id); S.clanIds = S.clanIds.map((c, j) => j === i ? id : c); commit();
     }
     const allDiscordGuilds = React.useMemo(() => {
         updateDomTagCache();
@@ -773,29 +752,28 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
     }, [showBrowser, autoDetect]);
     const clanGuilds = React.useMemo(() => allDiscordGuilds.filter(g => !!g.tag), [allDiscordGuilds]);
     const browserGuilds = React.useMemo(() => {
-        const source = allDiscordGuilds;
-        if (!browserFilter.trim()) return source;
+        if (!browserFilter.trim()) return allDiscordGuilds;
         const f = browserFilter.toLowerCase();
-        return source.filter(g => g.name.toLowerCase().includes(f) || g.id.includes(f));
+        return allDiscordGuilds.filter(g => g.name.toLowerCase().includes(f) || g.id.includes(f));
     }, [allDiscordGuilds, browserFilter]);
     return (
         <div>
             <div className="rs-settings-panel">
                 <PanelToggle label="Enabled" description="Rotate your visible clan badge through server IDs" value={settings.store.clanEnabled} color={C.clan}
-                    onChange={v => { settings.store.clanEnabled = v; if (S.pluginActive) { stopClanTimer(); if (v) scheduleClanLoop(); } }} />
+                    onChange={v => { settings.store.clanEnabled = v; clanLoop.restart(); }} />
                 <PanelToggle label="Randomize" description="Pick clan randomly instead of in order" value={settings.store.clanRandomize} color={C.clan}
                     onChange={v => { settings.store.clanRandomize = v; }} />
                 <PanelToggle label="Auto-Detect" description="Automatically cycle through all your joined servers" value={settings.store.clanAutoDetect} color={C.clan}
-                    onChange={v => { settings.store.clanAutoDetect = v; S.cachedClanGuilds = []; S.lastClanFetch = 0; forceUpdate(); }} />
+                    onChange={v => { settings.store.clanAutoDetect = v; S.cachedClanGuilds = []; S.lastClanFetch = 0; }} />
                 <PanelInterval label="Interval" description="Seconds between clan changes (always independent timer)"
                     storeKey="clanIntervalSeconds"
-                    onApply={() => { if (S.pluginActive && settings.store.clanEnabled) { stopClanTimer(); scheduleClanLoop(); } }} />
+                    onApply={clanLoop.restart} />
                 {settings.store.clanAutoDetect && (
                     <PanelInterval label="Auto-Detect Refresh" description="How often to re-fetch your server list (seconds)"
                         storeKey="clanAutoDetectRefreshSeconds" />
                 )}
                 <div className="rs-divider" style={{ margin: "6px 0" }} />
-                <OnCloseClanPanel forceUpdate={forceUpdate} />
+                <OnCloseClanPanel />
             </div>
             <div className="rs-divider" style={{ margin: "8px 0" }} />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 7 }}>
@@ -809,7 +787,7 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
                 {autoDetect ? <span>Auto-Detect <b style={{ color: C.enabled }}>ON</b> - cycling all joined servers.</span>
                     : <span>Server IDs to rotate clan tag. Click ID to edit inline.</span>}
             </div>
-            {confirm && <ConfirmBox msg="Delete all clan IDs?" onConfirm={() => { S.clanIds = []; S.clanSeqIdx = 0; S.clanLastVal = null; saveData(); forceUpdate(); setConfirm(false); }} onCancel={() => setConfirm(false)} />}
+            {confirm && <ConfirmBox msg="Delete all clan IDs?" onConfirm={() => { S.clanIds = []; S.clanSeqIdx = 0; S.clanLastVal = null; commit(); setConfirm(false); }} onCancel={() => setConfirm(false)} />}
             {autoDetect ? (
                 <div style={{ padding: "8px 10px", border: "1px solid rgba(66,165,245,.2)", borderRadius: 8, marginBottom: 8, background: "rgba(10,20,50,.6)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
@@ -842,11 +820,8 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
                             <div key={id} {...dProps(i)} className={cls(i, "rs-item")}>
                                 <span className="rs-drag">⠿</span>
                                 {editIdx === i
-                                    ? <input autoFocus className="rs-item-input" value={editVal}
-                                        onChange={e => setEditVal(e.target.value)}
-                                        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") saveEdit(i); if (e.key === "Escape") setEditIdx(null); }}
-                                        onBlur={() => saveEdit(i)} />
-                                    : <span className="rs-item-mono" onClick={() => { setEditIdx(i); setEditVal(id); }}>{id}</span>
+                                    ? <EditInput value={id} onSave={v => saveEdit(i, v)} onCancel={() => setEditIdx(null)} />
+                                    : <span className="rs-item-mono" onClick={() => setEditIdx(i)}>{id}</span>
                                 }
                                 <span style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0, maxWidth: 220, overflow: "hidden" }}>
                                     {displayTag && <span style={{ fontSize: 9, padding: "1px 5px", borderRadius: 8, background: `${C.clan}30`, color: C.clan, border: `1px solid ${C.clan}55`, fontWeight: 800, flexShrink: 0 }}>[{displayTag}]</span>}
@@ -861,11 +836,7 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
                             );
                         })}
                     </div>
-                    <div className="rs-row" style={{ marginTop: 6 }}>
-                        <TextInput value={input} onChange={setInput} placeholder="Server ID (17-20 digits)..."
-                            onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") add(); }} />
-                        <Button size="small" variant="primary" onClick={add} className="rs-btn-sm">Add</Button>
-                    </div>
+                    <AddRow placeholder="Server ID (17-20 digits)..." onAdd={add} style={{ marginTop: 6 }} />
                 </>
             )}
             <div className="rs-hint" style={{ marginTop: 6 }}>
@@ -904,9 +875,9 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
                                             }
                                             <span style={{ fontSize: 9, color: "#5a7a9a", fontFamily: "monospace", flexShrink: 0, userSelect: "all" as const, cursor: "text", padding: "1px 4px", borderRadius: 3, background: "rgba(255,255,255,.04)", border: "1px solid rgba(255,255,255,.06)" }} title="Click to select ID">{g.id}</span>
                                             {inList
-                                                ? <button onClick={() => { S.clanIds = S.clanIds.filter(c => c !== g.id); clanRejected.delete(g.id); S.clanSeqIdx = 0; S.clanLastVal = null; saveData(); forceUpdate(); }}
+                                                ? <button onClick={() => remove(g.id)}
                                                     style={{ padding: "2px 8px", borderRadius: 5, border: `1px solid ${INACT}44`, background: `${INACT}18`, color: INACT, cursor: "pointer", fontSize: 10, fontWeight: 800, flexShrink: 0 }}>✕</button>
-                                                : <button onClick={() => { clanRejected.delete(g.id); S.clanIds = [...S.clanIds, g.id]; saveData(); forceUpdate(); }}
+                                                : <button onClick={() => add(g.id)}
                                                     style={{ padding: "2px 8px", borderRadius: 5, border: `1px solid ${C.clan}44`, background: `${C.clan}18`, color: C.clan, cursor: "pointer", fontSize: 10, fontWeight: 800, flexShrink: 0 }}>+</button>
                                             }
                                         </div>
@@ -920,158 +891,104 @@ export function ClanTab({ forceUpdate }: { forceUpdate: () => void }) {
         </div>
     );
 }
-export function ProfileTab({ forceUpdate }: { forceUpdate: () => void }) {
+function BioCard() {
     const [bioDraft, setBioDraft] = React.useState("");
     const [bioEditIdx, setBioEditIdx] = React.useState<number | null>(null);
-    const [bioEditVal, setBioEditVal] = React.useState("");
-    const [prDraft, setPrDraft] = React.useState("");
-    const [prEditIdx, setPrEditIdx] = React.useState<number | null>(null);
-    const [prEditVal, setPrEditVal] = React.useState("");
-    const [gnDraft, setGnDraft] = React.useState("");
-    const [gnEditIdx, setGnEditIdx] = React.useState<number | null>(null);
-    const [gnEditVal, setGnEditVal] = React.useState("");
     const [confirmBio, setConfirmBio] = React.useState(false);
-    const [confirmPr, setConfirmPr] = React.useState(false);
-    const [confirmGn, setConfirmGn] = React.useState(false);
+    const editRef = React.useRef<HTMLTextAreaElement>(null);
+    const setBios = (next: string[]) => { S.bioEntries = next; S.bioSeqIdx = 0; S.bioLastVal = null; commit(); };
+    const { props: bioDProps, cls: bioCls } = useDrag((f, t) => setBios(reorder(S.bioEntries, f, t)));
+    function addBio() { const v = bioDraft.trim(); if (!v) return; S.bioEntries = [...S.bioEntries, v]; setBioDraft(""); commit(); }
+    function removeBio(i: number) { if (bioEditIdx === i) setBioEditIdx(null); setBios(S.bioEntries.filter((_, j) => j !== i)); }
+    function saveBioEdit(i: number) { const v = editRef.current?.value.trim(); if (v) S.bioEntries = S.bioEntries.map((b, j) => j === i ? v : b); setBioEditIdx(null); commit(); }
+    return (
+        <div className="rs-card" style={{ marginBottom: 8 }}>
+            <SectionHeader
+                label="Bio" color={C.bio} count={S.bioEntries.length}
+                enabled={settings.store.profileBioEnabled}
+                onToggleEnabled={v => { settings.store.profileBioEnabled = v; bioLoop.restart(); }}
+                rndValue={settings.store.bioRandomize} onToggleRnd={v => { settings.store.bioRandomize = v; }}
+                enableColor={C.bio}
+            />
+            <PanelInterval label="Bio Interval" description="Seconds between bio changes (ignored when Master Sync is ON)"
+                storeKey="bioIntervalSeconds" disabled={settings.store.globalSync}
+                onApply={bioLoop.restart} />
+            <div className="rs-divider" style={{ margin: "7px 0 6px" }} />
+            {confirmBio && <ConfirmBox msg="Delete all bio entries?" onConfirm={() => { setBios([]); setConfirmBio(false); }} onCancel={() => setConfirmBio(false)} />}
+            <div className="rs-bio-list">
+                {S.bioEntries.length === 0 && <div className="rs-empty">No bio entries - add below.</div>}
+                {S.bioEntries.map((e, i) => (
+                    <div key={`bio_${i}_${e.slice(0, 8)}`} {...bioDProps(i)} className={bioCls(i, `rs-bio-item${bioEditIdx === i ? " editing" : ""}`)}>
+                        <span className="rs-drag" style={{ padding: "5px 3px", display: "flex", alignItems: "center", alignSelf: "stretch" }}>⠿</span>
+                        {bioEditIdx === i
+                            ? <textarea autoFocus className="rs-bio-edit-area" ref={editRef} defaultValue={e}
+                                onKeyDown={(ev: React.KeyboardEvent) => { if (ev.key === "Enter" && ev.ctrlKey) saveBioEdit(i); if (ev.key === "Escape") setBioEditIdx(null); }} />
+                            : <div className="rs-bio-view" onClick={() => setBioEditIdx(i)}>{e}</div>
+                        }
+                        <div className="rs-bio-btns">
+                            {bioEditIdx === i
+                                ? (<><button className="rs-bio-btn save" onClick={() => saveBioEdit(i)}>&#10004;</button><button className="rs-bio-btn" onClick={() => setBioEditIdx(null)}>&#10005;</button></>)
+                                : (<><button className="rs-bio-btn" onClick={() => setBioEditIdx(i)}>&#9998;</button><button className="rs-bio-btn del" onClick={() => removeBio(i)}>&#10005;</button></>)
+                            }
+                        </div>
+                    </div>
+                ))}
+            </div>
+            <div className="rs-add-row">
+                <textarea value={bioDraft} onChange={e => setBioDraft(e.target.value)} placeholder="New bio entry... (multi-line OK)"
+                    onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); addBio(); } }} />
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <button className="rs-btn" style={{ background: C.bio }} onClick={addBio}>Add</button>
+                    {S.bioEntries.length > 0 && <button className="rs-clearall" onClick={() => setConfirmBio(true)}>Clear</button>}
+                </div>
+            </div>
+            <div className="rs-hint" style={{ marginTop: 3 }}>Click to edit · Drag to reorder · Ctrl+Enter to add · Interval: <b style={{ color: C.data }}>{settings.store.bioIntervalSeconds}s</b></div>
+        </div>
+    );
+}
+export function ProfileTab() {
     const prList = parseList(S.pronounsList);
-    const { props: bioDProps, cls: bioCls } = useDrag((f, t) => { S.bioEntries = reorder(S.bioEntries, f, t); S.bioSeqIdx = 0; S.bioLastVal = null; saveData(); forceUpdate(); });
-    const { props: prDProps, cls: prCls } = useDrag((f, t) => { S.pronounsList = reorder(prList, f, t).join("§"); S.prSeqIdx = 0; S.prLastVal = null; saveData(); forceUpdate(); });
-    const { props: gnDProps, cls: gnCls } = useDrag((f, t) => { S.globalNickEntries = reorder(S.globalNickEntries, f, t); S.globalNickSeqIdx = 0; S.globalNickLastVal = null; saveData(); forceUpdate(); });
-    function addBio() { const v = bioDraft.trim(); if (!v) return; S.bioEntries = [...S.bioEntries, v]; saveData(); setBioDraft(""); forceUpdate(); }
-    function removeBio(i: number) { S.bioEntries = S.bioEntries.filter((_, j) => j !== i); if (bioEditIdx === i) setBioEditIdx(null); S.bioSeqIdx = 0; S.bioLastVal = null; saveData(); forceUpdate(); }
-    function saveBioEdit(i: number) { const v = bioEditVal.trim(); if (!v) { setBioEditIdx(null); return; } S.bioEntries = [...S.bioEntries]; S.bioEntries[i] = v; saveData(); setBioEditIdx(null); forceUpdate(); }
-    function addPronoun() { const v = prDraft.trim(); if (!v || prList.includes(v)) return; S.pronounsList = [...prList, v].join("§"); saveData(); setPrDraft(""); forceUpdate(); }
-    function removePronoun(i: number) { S.pronounsList = prList.filter((_, j) => j !== i).join("§"); S.prSeqIdx = 0; S.prLastVal = null; saveData(); forceUpdate(); }
-    function savePrEdit(i: number) { const v = prEditVal.trim(); if (!v) { setPrEditIdx(null); return; } const n = [...prList]; n[i] = v; S.pronounsList = n.join("§"); saveData(); setPrEditIdx(null); forceUpdate(); }
-    function addGn() { const v = gnDraft.trim(); if (!v || S.globalNickEntries.includes(v)) return; S.globalNickEntries = [...S.globalNickEntries, v]; saveData(); setGnDraft(""); forceUpdate(); }
-    function removeGn(i: number) { S.globalNickEntries = S.globalNickEntries.filter((_, j) => j !== i); S.globalNickSeqIdx = 0; S.globalNickLastVal = null; saveData(); forceUpdate(); }
-    function saveGnEdit(i: number) { const v = gnEditVal.trim(); if (!v) { setGnEditIdx(null); return; } S.globalNickEntries = [...S.globalNickEntries]; S.globalNickEntries[i] = v; saveData(); setGnEditIdx(null); forceUpdate(); }
     return (
         <div>
             <div className="rs-card">
                 <SectionHeader
                     label="Global Display Name" color={C.nick} count={S.globalNickEntries.length}
                     enabled={settings.store.globalNickEnabled}
-                    onToggleEnabled={v => { settings.store.globalNickEnabled = v; if (S.pluginActive) { stopGlobalNickTimer(); if (v && !settings.store.globalSync) scheduleGlobalNickLoop(); } forceUpdate(); }}
-                    rndValue={settings.store.globalNickRandomize} onToggleRnd={v => { settings.store.globalNickRandomize = v; forceUpdate(); }}
+                    onToggleEnabled={v => { settings.store.globalNickEnabled = v; globalNickLoop.restart(); }}
+                    rndValue={settings.store.globalNickRandomize} onToggleRnd={v => { settings.store.globalNickRandomize = v; }}
                     enableColor={C.nick}
                 />
                 <PanelInterval label="Display Name Interval" description="Seconds between display name changes. Min enforced: 429s. Uses /users/@me global_name - separate endpoint from bio/pronouns."
                     storeKey="globalNickIntervalSeconds" disabled={settings.store.globalSync}
-                    onApply={() => { if (S.pluginActive && settings.store.globalNickEnabled && !settings.store.globalSync) { stopGlobalNickTimer(); scheduleGlobalNickLoop(); } }} />
+                    onApply={globalNickLoop.restart} />
                 <div className="rs-hint" style={{ margin: "4px 0 6px" }}>
                     Changes your <b style={{ color: C.nick }}>global display name</b> via <b style={{ color: C.hint }}>/users/@me</b> (global_name). Max 32 chars. Minimum interval: 429s.
                 </div>
                 <div className="rs-divider" style={{ margin: "5px 0 6px" }} />
-                {confirmGn && <ConfirmBox msg="Delete all display name entries?" onConfirm={() => { S.globalNickEntries = []; S.globalNickSeqIdx = 0; S.globalNickLastVal = null; saveData(); forceUpdate(); setConfirmGn(false); }} onCancel={() => setConfirmGn(false)} />}
-                {S.globalNickEntries.length === 0 && <div className="rs-empty" style={{ marginBottom: 5 }}>No display name entries yet.</div>}
-                <div style={{ maxHeight: 180, overflowY: "auto", paddingRight: 2 }}>
-                {S.globalNickEntries.map((n, i) => (
-                    <div key={`gn_${i}_${n}`} {...gnDProps(i)} className={gnCls(i, "rs-item rs-item-compact")}>
-                        <span className="rs-drag">⠿</span>
-                        {gnEditIdx === i
-                            ? <input autoFocus className="rs-item-input" value={gnEditVal}
-                                onChange={e => setGnEditVal(e.target.value)}
-                                onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") saveGnEdit(i); if (e.key === "Escape") setGnEditIdx(null); }}
-                                onBlur={() => saveGnEdit(i)} maxLength={32} />
-                            : <span className="rs-item-text" style={{ fontWeight: 600, color: C.nick }} onClick={() => { setGnEditIdx(i); setGnEditVal(n); }}>{n}</span>
-                        }
-                        <span style={{ fontSize: 9, color: "#757575" }}>{n.length}/32</span>
-                        <button className="rs-edit-btn" onClick={() => { setGnEditIdx(i); setGnEditVal(n); }}>&#9998;</button>
-                        <button className="rs-del-btn" onClick={() => removeGn(i)}>&#10005;</button>
-                    </div>
-                ))}
-                </div>
-                <div className="rs-row" style={{ marginTop: 5 }}>
-                    <TextInput value={gnDraft} onChange={(v: string) => setGnDraft(v.slice(0, 32))} placeholder="Add display name (max 32)..."
-                        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") addGn(); }} />
-                    <Button size="small" variant="primary" onClick={addGn} className="rs-btn-sm">Add</Button>
-                    {S.globalNickEntries.length > 0 && <button className="rs-clearall" onClick={() => setConfirmGn(true)}>Clear</button>}
-                </div>
+                <StringList items={S.globalNickEntries} color={C.nick} max={32} height={180} counter rowStyle={{ marginTop: 5 }}
+                    placeholder="Add display name (max 32)..." clearMsg="Delete all display name entries?"
+                    empty={<div className="rs-empty" style={{ marginBottom: 5 }}>No display name entries yet.</div>}
+                    onChange={(next, reset) => { S.globalNickEntries = next; if (reset) { S.globalNickSeqIdx = 0; S.globalNickLastVal = null; } commit(); }} />
             </div>
             <div className="rs-card" style={{ marginBottom: 8 }}>
                 <SectionHeader
                     label="Global Pronouns" color={C.pronoun} count={prList.length}
                     enabled={settings.store.profilePronounsEnabled}
-                    onToggleEnabled={v => { settings.store.profilePronounsEnabled = v; if (S.pluginActive) { stopPronounsTimer(); if (v && !settings.store.globalSync) schedulePronounsLoop(); } forceUpdate(); }}
-                    rndValue={settings.store.pronounsRandomize} onToggleRnd={v => { settings.store.pronounsRandomize = v; forceUpdate(); }}
+                    onToggleEnabled={v => { settings.store.profilePronounsEnabled = v; pronounsLoop.restart(); }}
+                    rndValue={settings.store.pronounsRandomize} onToggleRnd={v => { settings.store.pronounsRandomize = v; }}
                     enableColor={C.pronoun}
                 />
                 <PanelInterval label="Pronouns Interval" description="Seconds between global pronoun changes (ignored when Master Sync is ON)"
                     storeKey="pronounsIntervalSeconds" disabled={settings.store.globalSync}
-                    onApply={() => { if (S.pluginActive && settings.store.profilePronounsEnabled && !settings.store.globalSync) { stopPronounsTimer(); schedulePronounsLoop(); } }} />
+                    onApply={pronounsLoop.restart} />
                 <div className="rs-hint" style={{ margin: "4px 0 6px" }}>Applied globally via <b style={{ color: C.hint }}>/users/@me/profile</b>. Drag to reorder.</div>
                 <div className="rs-divider" style={{ margin: "5px 0 6px" }} />
-                {confirmPr && <ConfirmBox msg="Delete all pronouns?" onConfirm={() => { S.pronounsList = ""; S.prSeqIdx = 0; S.prLastVal = null; saveData(); forceUpdate(); setConfirmPr(false); }} onCancel={() => setConfirmPr(false)} />}
-                {prList.length === 0 && <div className="rs-empty" style={{ marginBottom: 5 }}>No pronouns yet.</div>}
-                <div style={{ maxHeight: 160, overflowY: "auto", paddingRight: 2 }}>
-                {prList.map((p, i) => (
-                    <div key={`pr_${i}_${p}`} {...prDProps(i)} className={prCls(i, "rs-item rs-item-compact")}>
-                        <span className="rs-drag">⠿</span>
-                        {prEditIdx === i
-                            ? <input autoFocus className="rs-item-input" value={prEditVal} maxLength={40}
-                                onChange={e => setPrEditVal(e.target.value)}
-                                onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") savePrEdit(i); if (e.key === "Escape") setPrEditIdx(null); }}
-                                onBlur={() => savePrEdit(i)} />
-                            : <span className="rs-item-text" style={{ flex: 1, fontSize: 12, color: C.pronoun, fontWeight: 600 }}
-                                onClick={() => { setPrEditIdx(i); setPrEditVal(p); }}
-                                onDoubleClick={() => { setPrEditIdx(i); setPrEditVal(p); }}>{p}</span>
-                        }
-                        <button className="rs-edit-btn" onClick={() => { setPrEditIdx(i); setPrEditVal(p); }}>&#9998;</button>
-                        <button className="rs-del-btn" onClick={() => removePronoun(i)}>&#10005;</button>
-                    </div>
-                ))}
-                </div>
-                <div className="rs-row" style={{ marginTop: 5 }}>
-                    <TextInput value={prDraft} onChange={setPrDraft} placeholder="Add pronoun (e.g. he/him)..."
-                        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") addPronoun(); }} />
-                    <Button size="small" variant="primary" onClick={addPronoun} className="rs-btn-sm">Add</Button>
-                    {prList.length > 0 && <button className="rs-clearall" onClick={() => setConfirmPr(true)}>Clear</button>}
-                </div>
+                <StringList items={prList} color={C.pronoun} max={40} height={160} rowStyle={{ marginTop: 5 }}
+                    placeholder="Add pronoun (e.g. he/him)..." clearMsg="Delete all pronouns?"
+                    empty={<div className="rs-empty" style={{ marginBottom: 5 }}>No pronouns yet.</div>}
+                    onChange={(next, reset) => { S.pronounsList = next.join("§"); if (reset) { S.prSeqIdx = 0; S.prLastVal = null; } commit(); }} />
             </div>
-            <div className="rs-card" style={{ marginBottom: 8 }}>
-                <SectionHeader
-                    label="Bio" color={C.bio} count={S.bioEntries.length}
-                    enabled={settings.store.profileBioEnabled}
-                    onToggleEnabled={v => { settings.store.profileBioEnabled = v; if (S.pluginActive) { stopBioTimer(); if (v && !settings.store.globalSync) scheduleBioLoop(); } forceUpdate(); }}
-                    rndValue={settings.store.bioRandomize} onToggleRnd={v => { settings.store.bioRandomize = v; forceUpdate(); }}
-                    enableColor={C.bio}
-                />
-                <PanelInterval label="Bio Interval" description="Seconds between bio changes (ignored when Master Sync is ON)"
-                    storeKey="bioIntervalSeconds" disabled={settings.store.globalSync}
-                    onApply={() => { if (S.pluginActive && settings.store.profileBioEnabled && !settings.store.globalSync) { stopBioTimer(); scheduleBioLoop(); } }} />
-                <div className="rs-divider" style={{ margin: "7px 0 6px" }} />
-                {confirmBio && <ConfirmBox msg="Delete all bio entries?" onConfirm={() => { S.bioEntries = []; S.bioSeqIdx = 0; S.bioLastVal = null; saveData(); forceUpdate(); setConfirmBio(false); }} onCancel={() => setConfirmBio(false)} />}
-                <div className="rs-bio-list">
-                    {S.bioEntries.length === 0 && <div className="rs-empty">No bio entries - add below.</div>}
-                    {S.bioEntries.map((e, i) => (
-                        <div key={`bio_${i}_${e.slice(0, 8)}`} {...bioDProps(i)} className={bioCls(i, `rs-bio-item${bioEditIdx === i ? " editing" : ""}`)}>
-                            <span className="rs-drag" style={{ padding: "5px 3px", display: "flex", alignItems: "center", alignSelf: "stretch" }}>⠿</span>
-                            {bioEditIdx === i
-                                ? <textarea autoFocus className="rs-bio-edit-area" value={bioEditVal}
-                                    onChange={ev => setBioEditVal(ev.target.value)}
-                                    onKeyDown={(ev: React.KeyboardEvent) => { if (ev.key === "Enter" && ev.ctrlKey) saveBioEdit(i); if (ev.key === "Escape") setBioEditIdx(null); }} />
-                                : <div className="rs-bio-view" onClick={() => { setBioEditIdx(i); setBioEditVal(e); }}>{e}</div>
-                            }
-                            <div className="rs-bio-btns">
-                                {bioEditIdx === i
-                                    ? (<><button className="rs-bio-btn save" onClick={() => saveBioEdit(i)}>&#10004;</button><button className="rs-bio-btn" onClick={() => setBioEditIdx(null)}>&#10005;</button></>)
-                                    : (<><button className="rs-bio-btn" onClick={() => { setBioEditIdx(i); setBioEditVal(e); }}>&#9998;</button><button className="rs-bio-btn del" onClick={() => removeBio(i)}>&#10005;</button></>)
-                                }
-                            </div>
-                        </div>
-                    ))}
-                </div>
-                <div className="rs-add-row">
-                    <textarea value={bioDraft} onChange={e => setBioDraft(e.target.value)} placeholder="New bio entry... (multi-line OK)"
-                        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); addBio(); } }} />
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        <button className="rs-btn" style={{ background: C.bio }} onClick={addBio}>Add</button>
-                        {S.bioEntries.length > 0 && <button className="rs-clearall" onClick={() => setConfirmBio(true)}>Clear</button>}
-                    </div>
-                </div>
-                <div className="rs-hint" style={{ marginTop: 3 }}>Click to edit · Drag to reorder · Ctrl+Enter to add · Interval: <b style={{ color: C.data }}>{settings.store.bioIntervalSeconds}s</b></div>
-            </div>
+            <BioCard />
         </div>
     );
 }

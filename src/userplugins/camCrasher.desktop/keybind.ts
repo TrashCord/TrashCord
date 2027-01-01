@@ -35,7 +35,7 @@ const VALID_IDS = new Set<number>(Object.values(IDS));
 const SIDED = /^R(Control|Shift|Alt|Super)$/;
 const active = new Map<number, "native" | "relay">();
 let supported: boolean | null = null;
-let recording = false;
+let cancel: (() => void) | null = null;
 
 function codeToKey(code: string): string | null {
     if (code.startsWith("Key")) return code.slice(3);
@@ -121,8 +121,9 @@ export async function bindKeybind(id: number, accelerator: unknown, cb: () => vo
         return !acc;
     }
     if (canUseNativeKeybinds() && nativeRegister(id, acc, cb)) {
-        if (active.get(id) !== "native") await relay.unregister();
-        active.set(id, "native");
+        const previous = active.get(id);
+        active.set(id, "native"); // before the await, or an unbind meanwhile would miss it
+        if (previous !== "native") await relay.unregister();
         return true;
     }
     if (active.get(id) === "native") nativeUnregister(id);
@@ -139,17 +140,19 @@ export async function unbindKeybind(id: number, relay: Relay) {
     else await relay.unregister();
 }
 
+export const cancelRecording = () => cancel?.();
+
 export function recordAccelerator(): Promise<string | null> {
-    if (recording) return Promise.resolve(null);
-    recording = true;
+    if (cancel) return Promise.resolve(null);
     return new Promise(resolve => {
         const held = new Set<string>();
         const finish = (value: string | null) => {
             window.removeEventListener("keydown", down, true);
             window.removeEventListener("keyup", up, true);
-            recording = false;
+            cancel = null;
             resolve(value);
         };
+        cancel = () => finish(null);
         const down = (e: KeyboardEvent) => {
             e.preventDefault();
             e.stopImmediatePropagation();

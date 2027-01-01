@@ -137,6 +137,7 @@ function drop(accelerator: string) {
 
 function dropAll() {
     for (const accelerator of [...channels.keys()]) drop(accelerator);
+    target = null;
 }
 
 export async function registerKeybinds(e: IpcMainInvokeEvent, accelerators: string[]): Promise<Record<string, string>> {
@@ -165,13 +166,11 @@ export async function registerKeybinds(e: IpcMainInvokeEvent, accelerators: stri
     const out: Record<string, string> = {};
     for (const accelerator of wanted) {
         const ch = channels.get(accelerator);
-        out[accelerator] = !ch || ch.dead ? "failed" : ch.owned ? "owned" : ch.peer ? "linked" : "failed";
+        out[accelerator] = ch?.owned ? "owned" : ch?.peer ? "linked" : "failed";
     }
     return out;
 }
 
-export function unregisterKeybinds(_e?: IpcMainInvokeEvent) {
-    dropAll();
-}
+export const unregisterKeybinds = () => dropAll();
 
 app.on("will-quit", dropAll);

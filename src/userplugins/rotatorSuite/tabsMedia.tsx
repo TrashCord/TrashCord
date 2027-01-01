@@ -8,58 +8,35 @@ import { ModalContent, ModalFooter, ModalHeader, ModalRoot, openModal } from "@u
 import { React } from "@webpack/common";
 import { arHasNitro, saveCloseConfig, startAvatarNitroWatcher, startNitroWatcher, stopAvatarNitroWatcher, stopNitroWatcher } from "./engine";
 import type { GifCtl } from "./media";
-import { arApplyAvatar, arBlobToDataUrl, arCropGif, arExportJSON, arFmtPreset, arFmtSec, arFullData, arGenPreview, arGetExcluded, arGetExt, arGifCropOk, arHasCrop, arImportJSON, arIsGif, arReorderArr, arRotateNext, arSaveData, arSchedule, arSetExcluded, arSfShuffle, arStartRotator, arStopRotator, arToast, arUid, bcrApplyColor, bcrPickNextColor, bcrRotateNext, bcrSaveData, bcrStartRotator, bcrStopRotator } from "./media";
-import { settings } from "./settings";
+import { arApplyAvatar, arBlobToDataUrl, arBytes, arCropGif, arExportJSON, arFmtPreset, arFmtSec, arFullData, arGenPreview, arGetExcluded, arGetExt, arGifCropOk, arHasCrop, arImportJSON, arIsGif, arRenderCrop, arRotateNext, arSaveData, arSchedule, arSetExcluded, arSfShuffle, arStartRotator, arStopRotator, arToast, arUid, bcrApplyColor, bcrPickNextColor, bcrResetCycle, bcrSaveData, bcrSchedule, bcrStartRotator, bcrStopRotator } from "./media";
+import { log, reorder, settings } from "./settings";
 import type { AvatarEntry, BcrCycleMode, CropParams } from "./shared";
-import { AR, AR_ACCEPT, AR_ALL_EXTS, AR_CIRC_D, AR_CIRC_R, AR_CONT_H, AR_DEFAULT_S, AR_EXP_S, AR_EXT_COLORS, AR_WARN_S, BCR_DEFAULT_S, BCR_MODES, S, bcrHexToHsv, bcrHsvToHex, bcrIsValidHex } from "./shared";
-import { CloseX, PanelToggle } from "./ui";
+import { AR, AR_ACCEPT, AR_ALL_EXTS, AR_CIRC_D, AR_CIRC_R, AR_CONT_H, AR_DEFAULT_S, AR_EXT_COLORS, AR_WARN_S, BCR_DEFAULT_S, BCR_MODES, S, bcrHexToHsv, bcrHsvToHex, bcrIsValidHex, emitNow } from "./shared";
+import { CloseX, EditInput, PanelToggle, useDrag } from "./ui";
 
 export function ArCropModal({ src, onApply, onSkip, modalProps }: { src: string; onApply: (d: string, cropParams?: CropParams) => void; onSkip: () => void; modalProps: any; }) {
     const [loaded, setLoaded] = React.useState(false);
-    const [imgNat, setImgNat] = React.useState({ w: 1, h: 1 });
-    const [offset, setOffS] = React.useState({ x: 0, y: 0 });
-    const [zoom, setZoomS] = React.useState(1);
-    const [rotation, setRotS] = React.useState(0);
-    const [minZoom, setMinZoom] = React.useState(1);
-    const zoomR = React.useRef(1);
-    const rotR = React.useRef(0);
-    const offR = React.useRef({ x: 0, y: 0 });
-    const natR = React.useRef({ w: 1, h: 1 });
-    const minZR = React.useRef(1);
-    const drag = React.useRef(false);
-    const lastP = React.useRef({ x: 0, y: 0 });
+    const [view, setView] = React.useState({ x: 0, y: 0, z: 1, r: 0 });
+    const cur = React.useRef(view);
+    const nat = React.useRef({ w: 1, h: 1, min: 1 });
+    const drag = React.useRef<{ x: number; y: number } | null>(null);
     const maskId = React.useRef("cm-" + arUid());
     const gif = arIsGif(src);
     const [busy, setBusy] = React.useState<{ done: number; total: number } | null>(null);
     const [err, setErr] = React.useState<string | null>(null);
     const ctl = React.useRef<GifCtl>({ cancelled: false });
     React.useEffect(() => () => { ctl.current.cancelled = true; }, []);
-    const sync = (o: { x: number; y: number }, z: number, r: number) => {
-        const cos = Math.abs(Math.cos(r * Math.PI / 180)), sin = Math.abs(Math.sin(r * Math.PI / 180));
-        const { w, h } = natR.current;
-        const bbW = (w * cos + h * sin) * z, bbH = (w * sin + h * cos) * z;
-        const mx = Math.max(0, bbW / 2 - AR_CIRC_R), my = Math.max(0, bbH / 2 - AR_CIRC_R);
-        return { x: Math.max(-mx, Math.min(mx, o.x)), y: Math.max(-my, Math.min(my, o.y)) };
+    const update = (change: Partial<typeof view>) => {
+        const n = { ...cur.current, ...change }, { w, h, min } = nat.current;
+        n.z = Math.max(min, Math.min(min * 4, n.z));
+        const cos = Math.abs(Math.cos(n.r * Math.PI / 180)), sin = Math.abs(Math.sin(n.r * Math.PI / 180));
+        const mx = Math.max(0, (w * cos + h * sin) * n.z / 2 - AR_CIRC_R), my = Math.max(0, (w * sin + h * cos) * n.z / 2 - AR_CIRC_R);
+        n.x = Math.max(-mx, Math.min(mx, n.x)); n.y = Math.max(-my, Math.min(my, n.y));
+        cur.current = n; setView(n);
     };
-    const setAll = (o: { x: number; y: number }, z: number, r: number) => {
-        const c = sync(o, z, r);
-        zoomR.current = z; rotR.current = r; offR.current = c;
-        setZoomS(z); setRotS(r); setOffS(c);
-    };
-    React.useEffect(() => {
-        const img = new Image();
-        img.onload = () => {
-            const w = img.naturalWidth, h = img.naturalHeight;
-            const mz = Math.max(AR_CIRC_D / w, AR_CIRC_D / h);
-            natR.current = { w, h }; minZR.current = mz;
-            setImgNat({ w, h }); setMinZoom(mz);
-            setAll({ x: 0, y: 0 }, mz, 0);
-            setLoaded(true);
-        };
-        img.src = src;
-    }, []);
+    const reset = () => update({ x: 0, y: 0, z: nat.current.min, r: 0 });
     const doApply = async () => {
-        const cp: CropParams = { ox: offR.current.x, oy: offR.current.y, zoom: zoomR.current, rot: rotR.current };
+        const cp: CropParams = { ox: cur.current.x, oy: cur.current.y, zoom: cur.current.z, rot: cur.current.r };
         if (gif) {
             if (busy) return;
             ctl.current = { cancelled: false }; setErr(null); setBusy({ done: 0, total: 0 });
@@ -67,23 +44,10 @@ export function ArCropModal({ src, onApply, onSkip, modalProps }: { src: string;
                 const out = await arCropGif(src, cp, (done, total) => { if (done === total || done % 3 === 0) setBusy({ done, total }); }, ctl.current);
                 if (!out) { setBusy(null); return; }
                 onApply(out); modalProps.onClose();
-            } catch (e: any) { setBusy(null); setErr(String(e?.message ?? e)); if (settings.store.enableLogs) console.error("[RS/GifCrop]", e); }
+            } catch (e: any) { setBusy(null); setErr(String(e?.message ?? e)); log("error", "[RS/GifCrop]", e); }
             return;
         }
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        await new Promise<void>(r => { img.onload = () => r(); img.src = src; });
-        const canvas = document.createElement("canvas");
-        canvas.width = AR_EXP_S; canvas.height = AR_EXP_S;
-        const ctx = canvas.getContext("2d")!;
-        const ratio = AR_EXP_S / AR_CIRC_D;
-        ctx.save();
-        ctx.translate(AR_EXP_S / 2 + cp.ox * ratio, AR_EXP_S / 2 + cp.oy * ratio);
-        ctx.rotate(cp.rot * Math.PI / 180);
-        ctx.scale(cp.zoom * ratio, cp.zoom * ratio);
-        ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-        ctx.restore();
-        onApply(canvas.toDataURL("image/png"), cp);
+        onApply(await arRenderCrop(src, cp), cp);
         modalProps.onClose();
     };
     return (
@@ -105,17 +69,17 @@ export function ArCropModal({ src, onApply, onSkip, modalProps }: { src: string;
             </ModalHeader>
             <ModalContent style={{ padding: 0, overflow: "hidden" }}>
                 <div style={{ width: "100%", height: AR_CONT_H, background: "#0b0b0e", position: "relative", cursor: loaded ? "grab" : "default", userSelect: "none", overflow: "hidden" }}
-                    onPointerDown={e => { if (!loaded) return; drag.current = true; lastP.current = { x: e.clientX, y: e.clientY }; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); e.preventDefault(); }}
-                    onPointerMove={e => { if (!drag.current) return; const dx = e.clientX - lastP.current.x, dy = e.clientY - lastP.current.y; lastP.current = { x: e.clientX, y: e.clientY }; const no = sync({ x: offR.current.x + dx, y: offR.current.y + dy }, zoomR.current, rotR.current); offR.current = no; setOffS({ ...no }); }}
-                    onPointerUp={() => { drag.current = false; }}
-                    onPointerCancel={() => { drag.current = false; }}
-                    onWheel={e => { if (!loaded) return; const z = Math.max(minZR.current, Math.min(minZR.current * 4, zoomR.current * (e.deltaY < 0 ? 1.08 : 0.92))); const c = sync(offR.current, z, rotR.current); zoomR.current = z; offR.current = c; setZoomS(z); setOffS({ ...c }); }}
+                    onPointerDown={e => { if (!loaded) return; drag.current = { x: e.clientX, y: e.clientY }; e.currentTarget.setPointerCapture(e.pointerId); e.preventDefault(); }}
+                    onPointerMove={e => { const d = drag.current; if (!d) return; drag.current = { x: e.clientX, y: e.clientY }; update({ x: cur.current.x + e.clientX - d.x, y: cur.current.y + e.clientY - d.y }); }}
+                    onPointerUp={() => { drag.current = null; }}
+                    onPointerCancel={() => { drag.current = null; }}
+                    onWheel={e => { if (loaded) update({ z: cur.current.z * (e.deltaY < 0 ? 1.08 : 0.92) }); }}
                 >
-                    {loaded && (
-                        <div style={{ position: "absolute", left: "50%", top: "50%", width: 0, height: 0, transform: `translate(${offset.x}px, ${offset.y}px)` }}>
-                            <img src={src} draggable={false} style={{ position: "absolute", width: imgNat.w, height: imgNat.h, maxWidth: "none", transform: `translate(-50%, -50%) rotate(${rotation}deg) scale(${zoom})`, transformOrigin: "center center", pointerEvents: "none", userSelect: "none" }} />
-                        </div>
-                    )}
+                    <div style={{ position: "absolute", left: "50%", top: "50%", width: 0, height: 0, transform: `translate(${view.x}px, ${view.y}px)` }}>
+                        <img src={src} draggable={false}
+                        onLoad={e => { const { naturalWidth: w, naturalHeight: h } = e.currentTarget; nat.current = { w, h, min: Math.max(AR_CIRC_D / w, AR_CIRC_D / h) }; reset(); setLoaded(true); }}
+                        style={{ position: "absolute", maxWidth: "none", visibility: loaded ? "visible" : "hidden", transform: `translate(-50%, -50%) rotate(${view.r}deg) scale(${view.z})`, transformOrigin: "center center", pointerEvents: "none", userSelect: "none" }} />
+                    </div>
                     {!loaded && <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: AR.sub, fontSize: 13 }}>Loading…</div>}
                     <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
                         <defs><mask id={maskId.current}><rect width="100%" height="100%" fill="white"/><circle cx="50%" cy="50%" r={AR_CIRC_R} fill="black"/></mask></defs>
@@ -126,13 +90,13 @@ export function ArCropModal({ src, onApply, onSkip, modalProps }: { src: string;
                 <div style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                         <svg width="13" height="13" viewBox="0 0 24 24" fill={AR.sub}><path fillRule="evenodd" clipRule="evenodd" d="M2 5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V5Zm13.35 8.13 3.5 4.67c.37.5.02 1.2-.6 1.2H5.81a.75.75 0 0 1-.59-1.22l1.86-2.32a1.5 1.5 0 0 1 2.34 0l.5.64 2.23-2.97a2 2 0 0 1 3.2 0Z"/></svg>
-                        <input type="range" min={minZoom} max={minZoom * 4} step={0.0005} value={zoom} disabled={!loaded}
-                            onChange={e => { const z = Math.max(minZR.current, parseFloat(e.target.value)); const c = sync(offR.current, z, rotR.current); zoomR.current = z; offR.current = c; setZoomS(z); setOffS({ ...c }); }}
+                        <input type="range" min={nat.current.min} max={nat.current.min * 4} step={0.0005} value={view.z} disabled={!loaded}
+                            onChange={e => update({ z: parseFloat(e.target.value) })}
                             style={{ flex: 1, accentColor: AR.accent, cursor: loaded ? "pointer" : "default" } as React.CSSProperties} />
                         <svg width="19" height="19" viewBox="0 0 24 24" fill={AR.sub}><path fillRule="evenodd" clipRule="evenodd" d="M2 5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V5Zm13.35 8.13 3.5 4.67c.37.5.02 1.2-.6 1.2H5.81a.75.75 0 0 1-.59-1.22l1.86-2.32a1.5 1.5 0 0 1 2.34 0l.5.64 2.23-2.97a2 2 0 0 1 3.2 0Z"/></svg>
                     </div>
                     <div>
-                        <button disabled={!loaded} onClick={() => { const nr = (rotR.current + 90) % 360; rotR.current = nr; const c = sync(offR.current, zoomR.current, nr); offR.current = c; setRotS(nr); setOffS({ ...c }); }}
+                        <button disabled={!loaded} onClick={() => update({ r: (cur.current.r + 90) % 360 })}
                             style={{ padding: "6px 14px", borderRadius: 7, fontSize: 12, fontWeight: 600, cursor: loaded ? "pointer" : "not-allowed", outline: "none", border: `1px solid ${AR.accent}44`, background: AR.aD, color: AR.accent, opacity: loaded ? 1 : 0.45 }}>
                             ↻ 90°
                         </button>
@@ -146,7 +110,7 @@ export function ArCropModal({ src, onApply, onSkip, modalProps }: { src: string;
             </ModalContent>
             <ModalFooter separator={false}>
                 <div style={{ display: "flex", width: "100%", alignItems: "center" }}>
-                    <button disabled={!loaded} onClick={() => setAll({ x: 0, y: 0 }, minZR.current, 0)}
+                    <button disabled={!loaded} onClick={reset}
                         style={{ background: "none", border: "none", color: loaded ? AR.text : AR.sub, cursor: loaded ? "pointer" : "not-allowed", fontSize: 13, fontWeight: 500, padding: "0 4px", outline: "none" }}>
                         Reset
                     </button>
@@ -217,9 +181,7 @@ export function ArImageViewer({ entry, modalProps }: { entry: AvatarEntry; modal
         let alive = true, u = "";
         void arFullData(entry).then(full => {
             if (!alive) return;
-            const raw = atob(full.split(",")[1] ?? "");
-            const bytes = new Uint8Array(raw.length);
-            for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            const bytes = arBytes(full);
             u = URL.createObjectURL(new Blob([bytes], { type: /^data:([^;,]+)/.exec(full)?.[1] ?? "image/png" }));
             setMeta(m => ({ ...m, kb: Math.round(bytes.length / 1024) }));
             setUrl(u);
@@ -249,34 +211,19 @@ export function ArImageViewer({ entry, modalProps }: { entry: AvatarEntry; modal
         </ModalRoot>
     );
 }
-export function ArAvatarCard({
-    entry, isDragged, isDragOver, isExcluded,
-    onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd,
-    onRemove, onApplyNow, onCrop, onRename,
-}: {
-    entry: AvatarEntry; isDragged: boolean; isDragOver: boolean; isExcluded: boolean;
-    onDragStart: (e: React.DragEvent) => void; onDragOver: (e: React.DragEvent) => void;
-    onDragLeave: () => void; onDrop: (e: React.DragEvent) => void; onDragEnd: () => void;
-    onRemove: () => void; onApplyNow: () => void; onCrop?: () => void;
-    onRename: (l: string) => void;
+export function ArAvatarCard({ entry, drag, isDragged, isDragOver, isExcluded, onRemove, onCrop, onRename }: {
+    entry: AvatarEntry; drag: ReturnType<ReturnType<typeof useDrag>["props"]>;
+    isDragged: boolean; isDragOver: boolean; isExcluded: boolean;
+    onRemove: () => void; onCrop: () => void; onRename: (l: string) => void;
 }) {
     const [editing, setEditing] = React.useState(false);
-    const [editText, setEditText] = React.useState(entry.label);
     const ext = arGetExt(entry.data);
     const gifNoCrop = arIsGif(entry.data) && !arGifCropOk();
     const gifUrl = React.useRef<string | null>(null);
     const alive = React.useRef(true);
     React.useEffect(() => () => { alive.current = false; if (gifUrl.current) { URL.revokeObjectURL(gifUrl.current); gifUrl.current = null; } }, []);
-    React.useEffect(() => { setEditText(entry.label); }, [entry.label]);
-    const commit = () => {
-        const t = editText.trim();
-        if (t && t !== entry.label) onRename(t); else setEditText(entry.label);
-        setEditing(false);
-    };
-    const iStyle: React.CSSProperties = { flex: 1, background: "rgba(0,0,0,.38)", border: "1px solid rgba(255,255,255,.08)", borderRadius: 6, color: AR.text, fontSize: 12, padding: "2px 6px", outline: "none", minWidth: 0 };
     return (
-        <div draggable={!editing} onDragStart={editing ? undefined : onDragStart}
-            onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop} onDragEnd={onDragEnd}
+        <div {...drag} draggable={!editing}
             style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 9px", borderRadius: 8, marginBottom: 4, background: isDragOver ? AR.bg2 : AR.bg1, border: `1px solid ${isDragOver ? AR.accent : AR.line}`, opacity: isDragged ? 0.3 : isExcluded ? 0.5 : 1, cursor: editing ? "default" : "grab", userSelect: "none" as const }}>
             <svg width="11" height="11" viewBox="0 0 12 12" fill="var(--text-muted)" style={{ flexShrink: 0 }}>
                 <rect y="1" width="12" height="1.8" rx="0.9"/>
@@ -298,16 +245,8 @@ export function ArAvatarCard({
                         img.dataset.hover = "1";
                         void arFullData(entry).then(full => {
                             if (!alive.current || img.dataset.hover !== "1") return;
-                            try {
-                                const b64 = full.split(",")[1];
-                                const raw = atob(b64);
-                                const bytes = new Uint8Array(raw.length);
-                                for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-                                if (gifUrl.current) URL.revokeObjectURL(gifUrl.current);
-                                const url = URL.createObjectURL(new Blob([bytes], { type: "image/gif" }));
-                                gifUrl.current = url;
-                                img.src = url;
-                            } catch { img.src = full; }
+                            if (gifUrl.current) URL.revokeObjectURL(gifUrl.current);
+                            img.src = gifUrl.current = URL.createObjectURL(new Blob([arBytes(full)], { type: "image/gif" }));
                         });
                     } : undefined}
                     onMouseLeave={arIsGif(entry.data) ? e => {
@@ -323,12 +262,11 @@ export function ArAvatarCard({
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
                 {editing
-                    ? <input autoFocus value={editText} onChange={e => setEditText(e.target.value)} onBlur={commit}
-                        onKeyDown={e => { if (e.key === "Enter") commit(); if (e.key === "Escape") { setEditText(entry.label); setEditing(false); } e.stopPropagation(); }}
-                        onClick={e => e.stopPropagation()} style={iStyle} />
+                    ? <EditInput value={entry.label} onCancel={() => setEditing(false)} onSave={v => { setEditing(false); if (v && v !== entry.label) onRename(v); }}
+                        style={{ width: "100%", boxSizing: "border-box", color: AR.text, padding: "2px 6px", borderRadius: 6 }} />
                     : (
                         <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            <span title="Double-click to rename" onDoubleClick={e => { e.stopPropagation(); setEditing(true); setEditText(entry.label); }}
+                            <span title="Double-click to rename" onDoubleClick={e => { e.stopPropagation(); setEditing(true); }}
                                 style={{ fontSize: 13, color: isExcluded ? AR.sub : AR.text, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "text" }}>
                                 {entry.label}
                             </span>
@@ -340,7 +278,7 @@ export function ArAvatarCard({
             </div>
             <div style={{ display: "flex", gap: 3, flexShrink: 0 }}>
                 {[
-                    { color: AR.accent, title: "Use now", onClick: onApplyNow, icon: <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/> },
+                    { color: AR.accent, title: "Use now", onClick: () => void arApplyAvatar(entry), icon: <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/> },
                     { color: gifNoCrop ? "#4a5568" : "#00b0f4", title: gifNoCrop ? "GIF crop not supported here" : "Edit/Crop", onClick: gifNoCrop ? undefined : onCrop, icon: <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/> },
                     { color: AR.red, title: "Remove", onClick: onRemove, icon: <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/> },
                 ].map(({ color, title, onClick, icon }) => (
@@ -353,30 +291,74 @@ export function ArAvatarCard({
         </div>
     );
 }
-export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
-    const [list, setList] = React.useState<AvatarEntry[]>([...S.arAvatars]);
+const arInput: React.CSSProperties = { flex: 1, background: "rgba(0,0,0,.38)", border: "1px solid rgba(255,255,255,.08)", borderRadius: 6, color: AR.text, fontSize: 13, padding: "6px 10px", outline: "none", minWidth: 0 };
+function ArAddUrl({ loading, setLoading, onLoaded }: { loading: boolean; setLoading: (v: boolean) => void; onLoaded: (data: string, label: string, msg: string) => void }) {
     const [urlInput, setUrlInput] = React.useState("");
     const [labelInput, setLabelInput] = React.useState("");
+    const handleAddUrl = async () => {
+        const url = urlInput.trim();
+        if (!url) { arToast("Please enter a URL", "failure"); return; }
+        let parsed: URL;
+        try { parsed = new URL(url); if (!["http:", "https:"].includes(parsed.protocol)) throw new Error(); }
+        catch { arToast("Invalid URL - must start with http:// or https://", "failure"); return; }
+        const label = labelInput.trim() || parsed.pathname.split("/").pop()?.replace(/\.[^.]+$/, "") || "Avatar";
+        setLoading(true);
+        arToast("Fetching image…", "message");
+        try {
+            const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+            if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+            const ct = res.headers.get("content-type") ?? "";
+            if (ct && !ct.startsWith("image/") && !ct.startsWith("application/octet")) throw new Error(`Not an image (${ct})`);
+            const blob = await res.blob();
+            if (!blob.size) throw new Error("Empty response");
+            if (blob.size > 10_000_000) throw new Error("Image too large (>10 MB)");
+            const data = await arBlobToDataUrl(blob);
+            if (!data.startsWith("data:image/")) throw new Error("Could not read image data");
+            arToast("Image loaded");
+            setUrlInput(""); setLabelInput("");
+            onLoaded(data, label, `Added "${label}"`);
+        } catch (e: any) {
+            arToast(e?.name === "TimeoutError" ? "Request timed out (15s)" : `Failed: ${e.message ?? "Unknown"}`, "failure");
+        }
+        setLoading(false);
+    };
+    return (
+            <div style={{ display: "flex", gap: 6, marginTop: 6, marginBottom: 8, flexWrap: "wrap" as const }}>
+                <input placeholder="https://example.com/avatar.png" value={urlInput} onChange={e => setUrlInput(e.target.value)}
+                    onKeyDown={e => { if (e.key === "Enter") handleAddUrl(); }} style={arInput} />
+                <input placeholder="Label (optional)" value={labelInput} onChange={e => setLabelInput(e.target.value)} style={{ ...arInput, flex: "none", width: 130 }} />
+                <button onClick={handleAddUrl} disabled={loading || !urlInput.trim()}
+                    style={{ padding: "6px 16px", borderRadius: 6, fontSize: 13, fontWeight: 700, background: loading || !urlInput.trim() ? "rgba(156,103,255,.15)" : `linear-gradient(135deg, #7c3aed, ${AR.accent})`, border: `1px solid ${AR.accent}55`, color: loading || !urlInput.trim() ? AR.sub : "#fff", cursor: (loading || !urlInput.trim()) ? "not-allowed" : "pointer", outline: "none", flexShrink: 0 }}>
+                    {loading ? "…" : "Add URL"}
+                </button>
+            </div>
+    );
+}
+export function AvatarTab() {
+    const [list, setList] = React.useState<AvatarEntry[]>([...S.arAvatars]);
     const [loading, setLoading] = React.useState(false);
     const [running, setRunning] = React.useState(() => S.arRotatorTimer !== null);
     const [lSecStr, setLSecStr] = React.useState(() => String(settings.store.avatarIntervalSeconds ?? AR_DEFAULT_S));
     const [lRandom, setLRandom] = React.useState(() => settings.store.avatarRandom ?? true);
     const [lToast, setLToast] = React.useState(() => settings.store.avatarShowToast ?? true);
     const [excluded, setExcludedS] = React.useState(() => arGetExcluded());
-    const [draggedIdx, setDraggedIdx] = React.useState<number | null>(null);
-    const [dragOverIdx, setDragOverIdx] = React.useState<number | null>(null);
     const sec = parseInt(lSecStr) || AR_DEFAULT_S;
     const activeCount = list.filter(a => !excluded.includes(arGetExt(a.data))).length;
     const warnSec = sec > 0 && sec < AR_WARN_S;
     const hasGifs = list.some(e => arIsGif(e.data) && !excluded.includes("gif"));
-    const commit = (next: AvatarEntry[]) => { S.arAvatars = next; setList([...next]); void arSaveData(); };
+    const commit = (next: AvatarEntry[]) => { S.arAvatars = next; setList(next); void arSaveData(); };
+    const addCropped = (data: string, label: string, msg: string) => arOpenCropFor(data, async (cropped, cropParams) => {
+        const previewData = await arGenPreview(cropped, cropParams);
+        commit([...S.arAvatars, { id: arUid(), label, data: cropped, cropParams, previewData }]); arToast(msg);
+    });
+    const { props: dProps, over, dragging } = useDrag((f, t) => commit(reorder(S.arAvatars, f, t)));
     const setExcl = (arr: string[]) => {
         setExcludedS(arr); arSetExcluded(arr);
-        if (S.arRotatorTimer) { clearTimeout(S.arRotatorTimer); S.arRotatorTimer = null; arSchedule(); }
+        if (S.arRotatorTimer) arSchedule();
     };
     const applyInterval = (s: number) => {
         settings.store.avatarIntervalSeconds = s;
-        if (S.arRotatorTimer) { clearTimeout(S.arRotatorTimer); S.arRotatorTimer = null; arSchedule(); }
+        if (S.arRotatorTimer) arSchedule();
     };
     const validateApply = () => {
         const s = Math.max(1, parseInt(lSecStr) || AR_DEFAULT_S);
@@ -392,7 +374,7 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
         } else {
             stopAvatarNitroWatcher(); arStopRotator(); setRunning(false);
         }
-        forceUpdate();
+        emitNow();
     };
     const toggleRandom = () => {
         const n = !lRandom; setLRandom(n); settings.store.avatarRandom = n;
@@ -401,56 +383,17 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
     const toggleToast = () => {
         const n = !lToast; setLToast(n); settings.store.avatarShowToast = n;
     };
-    const handleAddUrl = async () => {
-        const url = urlInput.trim();
-        if (!url) { arToast("Please enter a URL", "failure"); return; }
-        let parsed: URL;
-        try { parsed = new URL(url); if (!["http:", "https:"].includes(parsed.protocol)) throw new Error(); }
-        catch { arToast("Invalid URL - must start with http:// or https://", "failure"); return; }
-        const label = labelInput.trim() || parsed.pathname.split("/").pop()?.replace(/\.[^.]+$/, "") || "Avatar";
-        setLoading(true);
-        arToast("Fetching image…", "message");
-        try {
-            const ctrl = new AbortController();
-            const timeout = setTimeout(() => ctrl.abort(), 15000);
-            const res = await fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timeout));
-            if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-            const ct = res.headers.get("content-type") ?? "";
-            if (ct && !ct.startsWith("image/") && !ct.startsWith("application/octet")) throw new Error(`Not an image (${ct})`);
-            const blob = await res.blob();
-            if (!blob.size) throw new Error("Empty response");
-            if (blob.size > 10_000_000) throw new Error("Image too large (>10 MB)");
-            const data = await arBlobToDataUrl(blob);
-            if (!data.startsWith("data:image/")) throw new Error("Could not read image data");
-            arToast("Image loaded", "success");
-            setLoading(false);
-            arOpenCropFor(data, async (cropped, cropParams) => { const previewData = await arGenPreview(cropped, cropParams); commit([...S.arAvatars, { id: arUid(), label, data: cropped, cropParams, previewData }]); setUrlInput(""); setLabelInput(""); arToast(`Added "${label}"`); });
-        } catch (e: any) {
-            arToast(e?.name === "AbortError" ? "Request timed out (15s)" : `Failed: ${e.message ?? "Unknown"}`, "failure");
-            setLoading(false);
-        }
-    };
     const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const files = Array.from(e.target.files ?? []);
         if (!files.length) return;
         setLoading(true);
-        if (files.length === 1) {
-            try {
-                const data = await new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(files[0]); });
-                setLoading(false);
-                arOpenCropFor(data, async (cropped, cropParams) => { const previewData = await arGenPreview(cropped, cropParams); commit([...S.arAvatars, { id: arUid(), label: files[0].name.replace(/\.[^.]+$/, ""), data: cropped, cropParams, previewData }]); arToast("Added"); });
-            } catch { arToast("Failed to read file", "failure"); setLoading(false); }
-        } else {
-            const entries: AvatarEntry[] = [];
-            for (const f of files) {
-                try {
-                    const data = await new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(f); });
-                    entries.push({ id: arUid(), label: f.name.replace(/\.[^.]+$/, ""), data });
-                } catch {}
-            }
-            if (entries.length) { commit([...S.arAvatars, ...entries]); arToast(`Added ${entries.length} avatar(s)`); }
-            setLoading(false);
-        }
+        const name = (f: File) => f.name.replace(/\.[^.]+$/, "");
+        const entries: AvatarEntry[] = [];
+        for (const f of files) try { entries.push({ id: arUid(), label: name(f), data: await arBlobToDataUrl(f) }); } catch {}
+        setLoading(false);
+        if (!entries.length) arToast("Failed to read file", "failure");
+        else if (files.length === 1) addCropped(entries[0].data, entries[0].label, "Added");
+        else { commit([...S.arAvatars, ...entries]); arToast(`Added ${entries.length} avatar(s)`); }
         e.target.value = "";
     };
     const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -464,18 +407,8 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
         const next = S.arAvatars.filter(a => a.id !== id);
         S.arShuffleQueue = next.length ? arSfShuffle(next.filter(a => !excluded.includes(arGetExt(a.data))).length) : [];
         commit(next);
-        if (!next.filter(a => !excluded.includes(arGetExt(a.data))).length && running) { arStopRotator(); setRunning(false); forceUpdate(); }
+        if (!next.filter(a => !excluded.includes(arGetExt(a.data))).length && running) { arStopRotator(); setRunning(false); emitNow(); }
     };
-    const moveEntry = (from: number, to: number) => {
-        if (to < 0 || to >= S.arAvatars.length) return;
-        commit(arReorderArr(S.arAvatars, from, to));
-    };
-    const onDS = (e: React.DragEvent, i: number) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(i)); setDraggedIdx(i); };
-    const onDO = (e: React.DragEvent, i: number) => { e.preventDefault(); e.stopPropagation(); if (draggedIdx !== null && draggedIdx !== i) setDragOverIdx(i); };
-    const onDL = () => setDragOverIdx(null);
-    const onDP = (e: React.DragEvent, to: number) => { e.preventDefault(); e.stopPropagation(); if (draggedIdx !== null && draggedIdx !== to) moveEntry(draggedIdx, to); setDraggedIdx(null); setDragOverIdx(null); };
-    const onDE = () => { setDraggedIdx(null); setDragOverIdx(null); };
-    const inputBaseStyle: React.CSSProperties = { flex: 1, background: "rgba(0,0,0,.38)", border: "1px solid rgba(255,255,255,.08)", borderRadius: 6, color: AR.text, fontSize: 13, padding: "6px 10px", outline: "none", minWidth: 0 };
     return (
         <div>
             <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", borderRadius: 10, marginBottom: 14, background: running ? `${AR.green}0f` : AR.bg1, border: `1px solid ${running ? AR.green + "2e" : AR.line}` }}>
@@ -502,7 +435,7 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
                             onFocus={e => e.target.select()}
                             onBlur={validateApply}
                             onKeyDown={e => { if (e.key === "Enter") { validateApply(); (e.target as HTMLInputElement).blur(); } e.stopPropagation(); }}
-                            style={{ ...inputBaseStyle, flex: "none", width: 72, textAlign: "center", padding: "3px 6px" }} />
+                            style={{ ...arInput, flex: "none", width: 72, textAlign: "center", padding: "3px 6px" }} />
                         <span style={{ fontSize: 12, color: AR.sub }}>sec</span>
                         <div style={{ display: "flex", gap: 3 }}>
                             {[60, 120, 300, 600, 900].map(s => (
@@ -521,15 +454,11 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
                 </div>
                 <div className="ar-card-row">
                     <span style={{ fontSize: 13, color: AR.text }}>{lRandom ? "🔀 Random (no repeats)" : "🔁 Sequential"}</span>
-                    <div onClick={toggleRandom} style={{ width: 34, height: 18, borderRadius: 9, flexShrink: 0, cursor: "pointer", background: lRandom ? AR.accent : "rgba(255,255,255,.13)", position: "relative", userSelect: "none" as const }}>
-                        <div style={{ position: "absolute", top: 2, left: lRandom ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#fff" }} />
-                    </div>
+                    <BcrToggle value={lRandom} color={AR.accent} onChange={toggleRandom} />
                 </div>
                 <div className="ar-card-row">
                     <span style={{ fontSize: 13, color: AR.text }}>Toast notifications</span>
-                    <div onClick={toggleToast} style={{ width: 34, height: 18, borderRadius: 9, flexShrink: 0, cursor: "pointer", background: lToast ? AR.accent : "rgba(255,255,255,.13)", position: "relative", userSelect: "none" as const }}>
-                        <div style={{ position: "absolute", top: 2, left: lToast ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#fff" }} />
-                    </div>
+                    <BcrToggle value={lToast} color={AR.accent} onChange={toggleToast} />
                 </div>
                 <div className="ar-card-row">
                     <span style={{ fontSize: 13, color: AR.text }}>
@@ -538,14 +467,11 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
                             {settings.store.avatarNitroCheck ? (arHasNitro() ? "Nitro ✓ - GIFs included" : "No Nitro - GIFs auto-skipped") : "disabled"}
                         </span>
                     </span>
-                    <div onClick={() => {
-                        const n = !settings.store.avatarNitroCheck;
-                        (settings.store as any).avatarNitroCheck = n;
+                    <BcrToggle value={settings.store.avatarNitroCheck} color={AR.accent} onChange={() => {
+                        const n = settings.store.avatarNitroCheck = !settings.store.avatarNitroCheck;
                         if (running) { if (n) startAvatarNitroWatcher(); else stopAvatarNitroWatcher(); }
-                        forceUpdate();
-                    }} style={{ width: 34, height: 18, borderRadius: 9, flexShrink: 0, cursor: "pointer", background: settings.store.avatarNitroCheck ? AR.accent : "rgba(255,255,255,.13)", position: "relative", userSelect: "none" as const }}>
-                        <div style={{ position: "absolute", top: 2, left: settings.store.avatarNitroCheck ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#fff" }} />
-                    </div>
+                        emitNow();
+                    }} />
                 </div>
             </div>
             <div style={{ background: AR.bg1, border: `1px solid ${AR.line}`, borderRadius: 10, padding: "12px 14px", marginBottom: 14 }}>
@@ -553,15 +479,7 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
             </div>
             <div style={{ height: 1, background: AR.line, margin: "12px 0" }} />
             <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1.2, color: AR.sub, textTransform: "uppercase" as const, marginBottom: 6 }}>Add Avatar</div>
-            <div style={{ display: "flex", gap: 6, marginTop: 6, marginBottom: 8, flexWrap: "wrap" as const }}>
-                <input placeholder="https://example.com/avatar.png" value={urlInput} onChange={e => setUrlInput(e.target.value)}
-                    onKeyDown={e => { if (e.key === "Enter") handleAddUrl(); }} style={inputBaseStyle} />
-                <input placeholder="Label (optional)" value={labelInput} onChange={e => setLabelInput(e.target.value)} style={{ ...inputBaseStyle, flex: "none", width: 130 }} />
-                <button onClick={handleAddUrl} disabled={loading || !urlInput.trim()}
-                    style={{ padding: "6px 16px", borderRadius: 6, fontSize: 13, fontWeight: 700, background: loading || !urlInput.trim() ? "rgba(156,103,255,.15)" : `linear-gradient(135deg, #7c3aed, ${AR.accent})`, border: `1px solid ${AR.accent}55`, color: loading || !urlInput.trim() ? AR.sub : "#fff", cursor: (loading || !urlInput.trim()) ? "not-allowed" : "pointer", outline: "none", flexShrink: 0 }}>
-                    {loading ? "…" : "Add URL"}
-                </button>
-            </div>
+            <ArAddUrl loading={loading} setLoading={setLoading} onLoaded={addCropped} />
             <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
                 <label style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, padding: "12px 8px", borderRadius: 10, cursor: loading ? "not-allowed" : "pointer", userSelect: "none" as const, background: "linear-gradient(135deg, rgba(88,101,242,.14), rgba(156,103,255,.14))", border: `1.5px dashed ${AR.accent}70` }}>
                     <input type="file" multiple accept={AR_ACCEPT} style={{ display: "none" }} onChange={handleFileUpload} disabled={loading} />
@@ -589,7 +507,7 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
                 {list.length > 0 && (
                     <div style={{ display: "flex", gap: 5 }}>
                         <button onClick={arExportJSON} style={{ padding: "3px 10px", borderRadius: 6, fontSize: 11, fontWeight: 600, cursor: "pointer", border: `1px solid ${AR.accent}44`, background: AR.aD, color: AR.accent, outline: "none" }}>📤 Export</button>
-                        <button onClick={() => { commit([]); S.arSeqIndex = 0; S.arShuffleQueue = []; if (running) { arStopRotator(); setRunning(false); settings.store.avatarEnabled = false; } forceUpdate(); }}
+                        <button onClick={() => { commit([]); S.arSeqIndex = 0; S.arShuffleQueue = []; if (running) { arStopRotator(); setRunning(false); settings.store.avatarEnabled = false; } emitNow(); }}
                             style={{ padding: "3px 10px", borderRadius: 6, fontSize: 11, fontWeight: 600, cursor: "pointer", border: `1px solid ${AR.red}44`, background: `${AR.red}18`, color: AR.red, outline: "none" }}>Clear all</button>
                     </div>
                 )}
@@ -599,12 +517,9 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
                     ? <div style={{ textAlign: "center", padding: "24px 0", color: AR.sub, fontSize: 13 }}><div style={{ fontSize: 26, marginBottom: 6 }}>🖼️</div>No avatars yet - add some above</div>
                     : list.map((entry, i) => (
                         <ArAvatarCard key={entry.id} entry={entry}
-                            isDragged={draggedIdx === i} isDragOver={dragOverIdx === i}
+                            drag={dProps(i)} isDragged={dragging(i)} isDragOver={over(i)}
                             isExcluded={excluded.includes(arGetExt(entry.data))}
-                            onDragStart={e => onDS(e, i)} onDragOver={e => onDO(e, i)}
-                            onDragLeave={onDL} onDrop={e => onDP(e, i)} onDragEnd={onDE}
                             onRemove={() => removeEntry(entry.id)}
-                            onApplyNow={() => void arApplyAvatar(entry)}
                             onCrop={() => void arFullData(entry).then(full => arOpenCropFor(full, async (d, cropParams) => { const previewData = await arGenPreview(d, cropParams); commit(S.arAvatars.map(a => a.id === entry.id ? { ...a, data: d, stored: false, cropParams, previewData } : a)); arToast("Updated"); }))}
                             onRename={l => commit(S.arAvatars.map(a => a.id === entry.id ? { ...a, label: l } : a))}
                         />
@@ -621,15 +536,15 @@ export function AvatarTab({ forceUpdate }: { forceUpdate: () => void }) {
         </div>
     );
 }
-export function OnCloseBannerPanel({ forceUpdate }: { forceUpdate: () => void }) {
+export function OnCloseBannerPanel() {
     const [enabled, setEnabled] = React.useState(S.closeBannerEnabled);
     const [color, setColor] = React.useState(S.closeBannerColor);
-    const save = () => { S.closeBannerColor = color.trim(); void saveCloseConfig(); forceUpdate(); };
+    const save = () => { S.closeBannerColor = color.trim(); saveCloseConfig(); emitNow(); };
     return (
         <div>
             <PanelToggle label="On-Close Banner" description="Apply a fixed banner color when Discord closes (beforeunload - not fired on crash/kill)"
                 value={enabled} color="#c084fc"
-                onChange={v => { S.closeBannerEnabled = v; setEnabled(v); void saveCloseConfig(); forceUpdate(); }} />
+                onChange={v => { S.closeBannerEnabled = v; setEnabled(v); saveCloseConfig(); }} />
             {enabled && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, padding: "7px 10px", border: "1px solid rgba(192,132,252,.25)", borderRadius: 7, background: "rgba(10,0,30,.5)", marginTop: 3 }}>
                     <div style={{ display: "flex", gap: 7, alignItems: "center" }}>
@@ -639,7 +554,7 @@ export function OnCloseBannerPanel({ forceUpdate }: { forceUpdate: () => void })
                             placeholder="#rrggbb"
                             maxLength={7}
                             style={{ flex: 1, background: "rgba(10,0,30,.7)", border: `1px solid ${bcrIsValidHex(color) ? "rgba(192,132,252,.44)" : "rgba(239,83,80,.5)"}`, borderRadius: 5, color: "#f0eaff", fontSize: 12, padding: "3px 7px", outline: "none", fontFamily: "monospace" }} />
-                        <button onClick={() => { const c = S.bcrCurrentColor ?? "#111214"; setColor(c); S.closeBannerColor = c; void saveCloseConfig(); forceUpdate(); }}
+                        <button onClick={() => { const c = S.bcrCurrentColor ?? "#111214"; setColor(c); S.closeBannerColor = c; saveCloseConfig(); emitNow(); }}
                             style={{ padding: "3px 9px", borderRadius: 5, border: "1px solid rgba(192,132,252,.3)", background: "rgba(192,132,252,.12)", color: "#c084fc", cursor: "pointer", fontSize: 10, fontWeight: 700, flexShrink: 0 }}>
                             Use current
                         </button>
@@ -659,10 +574,10 @@ export function BcrHr() { return <div style={{ height: 1, background: "rgba(255,
 export function BcrSwatch({ color, size = 22, active, onClick, title: t }: { color: string; size?: number; active?: boolean; onClick?: () => void; title?: string }) {
     return <div title={t ?? color} onClick={onClick} style={{ width: size, height: size, borderRadius: 5, background: bcrIsValidHex(color) ? color : "#333", flexShrink: 0, cursor: onClick ? "pointer" : "default", border: active ? "2px solid #c084fc" : "1.5px solid rgba(255,255,255,.18)", boxSizing: "border-box" }} />;
 }
-export function BcrToggle({ value, onChange }: { value: boolean; onChange: () => void }) {
-    return <div onClick={onChange} style={{ width: 34, height: 18, borderRadius: 9, flexShrink: 0, cursor: "pointer", background: value ? "#c084fc" : "rgba(255,255,255,.13)", position: "relative", userSelect: "none" }}><div style={{ position: "absolute", top: 2, left: value ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#fff" }} /></div>;
+export function BcrToggle({ value, onChange, color = "#c084fc" }: { value: boolean; onChange: () => void; color?: string }) {
+    return <div onClick={onChange} style={{ width: 34, height: 18, borderRadius: 9, flexShrink: 0, cursor: "pointer", background: value ? color : "rgba(255,255,255,.13)", position: "relative", userSelect: "none" }}><div style={{ position: "absolute", top: 2, left: value ? 16 : 2, width: 14, height: 14, borderRadius: "50%", background: "#fff" }} /></div>;
 }
-export function BcrHsvPicker({ value, onChange }: { value: string; onChange: (hex: string) => void }) {
+export function BcrHsvPicker({ value, onChange, onCommit }: { value: string; onChange: (hex: string) => void; onCommit?: (hex: string) => void }) {
     const W = 200, H = 110;
     const cvRef = React.useRef<HTMLCanvasElement>(null);
     const hsvR = React.useRef<[number, number, number]>(bcrIsValidHex(value) ? bcrHexToHsv(value) : [270, 0.48, 0.79]);
@@ -675,6 +590,7 @@ export function BcrHsvPicker({ value, onChange }: { value: string; onChange: (he
     const emit = (h: number, s: number, v: number) => { hsvR.current = [h, s, v]; setHsv([h, s, v]); const out = bcrHsvToHex(h, s, v); setHex(out); onChange(out); };
     const onSvPtr = (e: React.PointerEvent<HTMLCanvasElement>) => { const rect = cvRef.current!.getBoundingClientRect(); emit(hsvR.current[0], Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)), Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / rect.height))); };
     const onHuePtr = (e: React.PointerEvent<HTMLDivElement>) => { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); const t = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)); const h = t * 360; draw(h); emit(h, hsvR.current[1], hsvR.current[2]); };
+    const end = () => { if (dragCv.current || dragHue.current) onCommit?.(bcrHsvToHex(...hsvR.current)); dragCv.current = dragHue.current = false; };
     const HUE_GRAD = "linear-gradient(to right,#f00 0%,#ff0 17%,#0f0 33%,#0ff 50%,#00f 67%,#f0f 83%,#f00 100%)";
     return (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -682,25 +598,26 @@ export function BcrHsvPicker({ value, onChange }: { value: string; onChange: (he
                 <canvas ref={cvRef} width={W} height={H} style={{ display: "block" }}
                     onPointerDown={e => { dragCv.current = true; (e.target as HTMLElement).setPointerCapture(e.pointerId); onSvPtr(e); }}
                     onPointerMove={e => { if (dragCv.current) onSvPtr(e); }}
-                    onPointerUp={() => { dragCv.current = false; }} onPointerCancel={() => { dragCv.current = false; }} />
+                    onPointerUp={end} onPointerCancel={end} />
                 <div style={{ position: "absolute", top: Math.max(4, Math.min(H - 4, (1 - hsv[2]) * H)) - 4, left: Math.max(4, Math.min(W - 4, hsv[1] * W)) - 4, width: 8, height: 8, borderRadius: "50%", border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }} />
             </div>
             <div style={{ position: "relative", height: 14, borderRadius: 7, background: HUE_GRAD, cursor: "pointer" }}
                 onPointerDown={e => { dragHue.current = true; (e.target as HTMLElement).setPointerCapture(e.pointerId); onHuePtr(e); }}
                 onPointerMove={e => { if (dragHue.current) onHuePtr(e); }}
-                onPointerUp={() => { dragHue.current = false; }} onPointerCancel={() => { dragHue.current = false; }}>
+                onPointerUp={end} onPointerCancel={end}>
                 <div style={{ position: "absolute", top: 1, left: `${(hsv[0] / 360) * 100}%`, width: 12, height: 12, borderRadius: "50%", background: bcrHsvToHex(hsv[0], 1, 1), border: "2px solid #fff", transform: "translateX(-50%)", pointerEvents: "none", boxSizing: "border-box" }} />
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <div style={{ width: 22, height: 22, borderRadius: 4, background: bcrIsValidHex(hex) ? hex : "#333", border: "1.5px solid rgba(255,255,255,.18)", flexShrink: 0 }} />
-                <input value={hex} onChange={e => { const v = e.target.value; setHex(v); if (bcrIsValidHex(v)) { const h = bcrHexToHsv(v); hsvR.current = h; setHsv([...h]); draw(h[0]); onChange(v); } }} maxLength={7} style={{ flex: 1, background: "rgba(0,0,0,.4)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 5, color: "#f0e6ff", fontSize: 12, padding: "3px 7px", outline: "none", fontFamily: "monospace" }} />
+                <input value={hex} onChange={e => { const v = e.target.value; setHex(v); if (bcrIsValidHex(v)) { const h = bcrHexToHsv(v); hsvR.current = h; setHsv([...h]); draw(h[0]); onChange(v); onCommit?.(v); } }} maxLength={7} style={{ flex: 1, background: "rgba(0,0,0,.4)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 5, color: "#f0e6ff", fontSize: 12, padding: "3px 7px", outline: "none", fontFamily: "monospace" }} />
             </div>
         </div>
     );
 }
-export function BcrHueRadiusSlider({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+export function BcrHueRadiusSlider({ value, onChange, onCommit }: { value: number; onChange: (v: number) => void; onCommit: () => void }) {
     const pct = ((value - 1) / 179) * 100;
     const dragRef = React.useRef(false);
+    const end = () => { dragRef.current = false; onCommit(); };
     const onPtr = (e: React.PointerEvent<HTMLDivElement>) => { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); const t = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)); onChange(Math.round(1 + t * 179)); };
     return (
         <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -711,7 +628,7 @@ export function BcrHueRadiusSlider({ value, onChange }: { value: number; onChang
             <div style={{ position: "relative", height: 20, cursor: "pointer" }}
                 onPointerDown={e => { dragRef.current = true; (e.target as HTMLElement).setPointerCapture(e.pointerId); onPtr(e); }}
                 onPointerMove={e => { if (dragRef.current) onPtr(e); }}
-                onPointerUp={() => { dragRef.current = false; }} onPointerCancel={() => { dragRef.current = false; }}>
+                onPointerUp={end} onPointerCancel={end}>
                 <div style={{ position: "absolute", top: "50%", left: 0, right: 0, height: 4, borderRadius: 2, background: "rgba(255,255,255,.12)", transform: "translateY(-50%)" }} />
                 <div style={{ position: "absolute", top: "50%", left: 0, width: `${pct}%`, height: 4, borderRadius: 2, background: "#c084fc", transform: "translateY(-50%)" }} />
                 <div style={{ position: "absolute", top: "50%", left: `${pct}%`, width: 14, height: 14, borderRadius: "50%", background: "#c084fc", border: "2px solid #fff", transform: "translate(-50%,-50%)", boxShadow: "0 0 4px rgba(0,0,0,.5)" }} />
@@ -725,41 +642,21 @@ export function FavsReorderList({ favs, commitFavs, setPreview, setSubTab }: {
     setPreview: (hex: string) => void;
     setSubTab: (t: "color" | "cycle" | "favs") => void;
 }) {
-    const dragRef = React.useRef<number | null>(null);
-    const [overIdx, setOverIdx] = React.useState<number | null>(null);
+    const { props: dProps, over, dragging } = useDrag((f, t) => void commitFavs(reorder(favs, f, t)));
     const [editIdx, setEditIdx] = React.useState<number | null>(null);
     const [editVal, setEditVal] = React.useState("");
+    const startEdit = (i: number) => { setEditIdx(i); setEditVal(favs[i]); };
     const saveHexEdit = (i: number) => {
         const v = editVal.trim().toLowerCase();
-        if (bcrIsValidHex(v) && v !== favs[i]) {
-            const next = [...favs]; next[i] = v; void commitFavs(next);
-        }
+        if (bcrIsValidHex(v) && v !== favs[i]) void commitFavs(favs.map((f, j) => j === i ? v : f));
         setEditIdx(null);
     };
-    const onDS = (e: React.DragEvent, i: number) => { dragRef.current = i; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(i)); };
-    const onDO = (e: React.DragEvent, i: number) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; setOverIdx(prev => prev !== i ? i : prev); };
-    const onDL = (i: number) => setOverIdx(prev => prev === i ? null : prev);
-    const onDP = (e: React.DragEvent, to: number) => {
-        e.preventDefault();
-        const from = dragRef.current;
-        if (from !== null && from !== to) {
-            const next = [...favs];
-            const [item] = next.splice(from, 1);
-            next.splice(to, 0, item);
-            void commitFavs(next);
-        }
-        dragRef.current = null; setOverIdx(null);
-    };
-    const onDE = () => { dragRef.current = null; setOverIdx(null); };
     return (
         <div style={{ maxHeight: 280, overflowY: "auto", paddingRight: 2 }}>
             {favs.map((hex, i) => {
-                const isDragged = dragRef.current === i;
-                const isOver = overIdx === i && dragRef.current !== i;
+                const isDragged = dragging(i), isOver = over(i);
                 return (
-                    <div key={`${hex}_${i}`} draggable={editIdx !== i}
-                        onDragStart={e => editIdx !== i && onDS(e, i)} onDragOver={e => onDO(e, i)}
-                        onDragLeave={() => onDL(i)} onDrop={e => onDP(e, i)} onDragEnd={onDE}
+                    <div key={`${hex}_${i}`} {...dProps(i)} draggable={editIdx !== i}
                         style={{ display: "flex", alignItems: "center", gap: 7, padding: "5px 8px", borderRadius: 7, marginBottom: 3, background: isOver ? "rgba(192,132,252,.09)" : "rgba(255,255,255,.03)", border: `1px solid ${isOver ? "rgba(192,132,252,.5)" : "rgba(255,255,255,.07)"}`, opacity: isDragged ? 0.3 : 1, cursor: editIdx === i ? "default" : "grab", userSelect: "none" }}>
                         <svg width="10" height="10" viewBox="0 0 12 12" fill="rgba(255,255,255,.3)" style={{ flexShrink: 0 }}>
                             <rect y="1" width="12" height="1.8" rx="0.9"/>
@@ -776,9 +673,9 @@ export function FavsReorderList({ favs, commitFavs, setPreview, setSubTab }: {
                                 onBlur={() => saveHexEdit(i)}
                                 style={{ flex: 1, fontFamily: "monospace", fontSize: 11, userSelect: "text" }} />
                             : <span style={{ flex: 1, fontSize: 11, color: "#f0e6ff", fontFamily: "monospace", userSelect: "all", cursor: "text" }}
-                                onDoubleClick={e => { e.stopPropagation(); setEditIdx(i); setEditVal(hex); }}>{hex}</span>
+                                onDoubleClick={e => { e.stopPropagation(); startEdit(i); }}>{hex}</span>
                         }
-                        <button className="rs-edit-btn" title="Edit hex" onClick={e => { e.stopPropagation(); setEditIdx(i); setEditVal(hex); }}>&#9998;</button>
+                        <button className="rs-edit-btn" title="Edit hex" onClick={e => { e.stopPropagation(); startEdit(i); }}>&#9998;</button>
                         <button onClick={e => { e.stopPropagation(); if (editIdx === i) setEditIdx(null); void commitFavs(favs.filter((_, j) => j !== i)); }}
                             style={{ background: "none", border: "none", cursor: "pointer", color: "rgba(255,255,255,.3)", fontSize: 12, padding: 0, outline: "none", lineHeight: 1, flexShrink: 0 }}>✕</button>
                     </div>
@@ -787,7 +684,7 @@ export function FavsReorderList({ favs, commitFavs, setPreview, setSubTab }: {
         </div>
     );
 }
-export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
+export function BannerTab() {
     const [running, setRunning] = React.useState(S.bcrRotatorTimer !== null);
     const [subTab, setSubTab] = React.useState<"color" | "cycle" | "favs">("color");
     const [mode, setMode] = React.useState<BcrCycleMode>((settings.store.bannerMode as BcrCycleMode) ?? "full_random");
@@ -798,32 +695,30 @@ export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
     const [favs, setFavs] = React.useState<string[]>([...S.bcrFavorites]);
     const [preview, setPreview] = React.useState(S.bcrCurrentColor ?? "#111214");
     const [applying, setApplying] = React.useState(false);
-    const [liveColor, setLive] = React.useState<string | null>(S.bcrCurrentColor);
-    React.useEffect(() => { S.bcrOnColorApplied = hex => { setLive(hex); forceUpdate(); }; return () => { S.bcrOnColorApplied = null; }; }, []);
     const PRESET_HEX = ["#111214", "#5865f2", "#3ba55c", "#ed4245", "#faa61a", "#c084fc", "#00b0f4", "#ff6b6b", "#1e3a5f", "#2d1b69", "#701a75", "#065f46"];
     const PRESET_S = [30, 60, 120, 300, 600, 1800, 3600];
     const commitFavs = async (nf: string[]) => { S.bcrFavorites = nf; setFavs([...nf]); S.bcrUsedFavs = S.bcrUsedFavs.filter(c => nf.includes(c)); await bcrSaveData(); };
-    const handleModeChange = (m: BcrCycleMode) => { setMode(m); (settings.store as any).bannerMode = m; S.bcrRandomBatch = []; S.bcrSeqBatch = []; S.bcrUsedFavs = []; S.bcrGradientState = null; S.bcrMonoBaseHue = null; S.bcrSeqBaseHue = 0; S.bcrShadeStep = 0; S.bcrShadeDir = 1; if (running) { bcrStopRotator(); S.bcrRotatorTimer = setTimeout(bcrRotateNext, Math.max(1, settings.store.bannerIntervalSeconds ?? BCR_DEFAULT_S) * 1000); setRunning(true); } };
-    const handleSecBlur = (raw: string) => { const v = Math.max(5, parseInt(raw) || BCR_DEFAULT_S); setSec(v); setSecStr(String(v)); (settings.store as any).bannerIntervalSeconds = v; if (running) { if (S.bcrRotatorTimer) clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = setTimeout(bcrRotateNext, v * 1000); } };
-    const handleHueRChange = (v: number) => { setHueR(v); (settings.store as any).bannerHueRadius = v; S.bcrRandomBatch = []; };
-    const handleBaseChange = (hex: string) => { setBase(hex); (settings.store as any).bannerCustomBaseColor = hex; S.bcrRandomBatch = []; S.bcrSeqBatch = []; S.bcrMonoBaseHue = null; S.bcrShadeStep = 0; S.bcrShadeDir = 1; };
+    const handleModeChange = (m: BcrCycleMode) => { setMode(m); settings.store.bannerMode = m; bcrResetCycle(); if (running) bcrSchedule(); };
+    const applySec = (v: number) => { setSec(v); setSecStr(String(v)); settings.store.bannerIntervalSeconds = v; if (running) bcrSchedule(); };
+    const handleSecBlur = (raw: string) => applySec(Math.max(5, parseInt(raw) || BCR_DEFAULT_S));
+    const commitHueR = () => { settings.store.bannerHueRadius = hueR; S.bcrRandomBatch = []; };
+    const commitBase = (hex: string) => { settings.store.bannerCustomBaseColor = hex; S.bcrRandomBatch = []; S.bcrSeqBatch = []; S.bcrShadeStep = 0; S.bcrShadeDir = 1; };
     const handleToggle = () => {
         if (running) {
-            bcrStopRotator(); (settings.store as any).bannerEnabled = false; setRunning(false);
+            bcrStopRotator(); settings.store.bannerEnabled = false; setRunning(false);
             if (settings.store.bannerNitroCheck) stopNitroWatcher();
         } else {
-            bcrStartRotator(true); (settings.store as any).bannerEnabled = true; setRunning(true);
+            bcrStartRotator(true); settings.store.bannerEnabled = true; setRunning(true);
             if (settings.store.bannerNitroCheck) startNitroWatcher();
         }
-        forceUpdate();
+        emitNow();
     };
     const applyNow = async () => { if (applying || !bcrIsValidHex(preview)) return; setApplying(true); await bcrApplyColor(preview); setApplying(false); };
-    const skipNow = async () => { const color = await bcrPickNextColor(); setPreview(color); await bcrApplyColor(color); if (running) { if (S.bcrRotatorTimer) clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = setTimeout(bcrRotateNext, Math.max(1, sec) * 1000); } };
+    const skipNow = async () => { const color = await bcrPickNextColor(); setPreview(color); await bcrApplyColor(color); if (running) bcrSchedule(); };
     const prevLower = preview.toLowerCase();
     const curMode = BCR_MODES.find(m => m.id === mode);
     const needsBase = curMode?.needsBase;
     const needsHueR = curMode?.needsHueR;
-    const showLive = settings.store.bannerShowCurrentColor && bcrIsValidHex(liveColor ?? "");
     const fmtS = (s: number) => s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
     return (
         <div>
@@ -864,7 +759,7 @@ export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
                     {needsBase && (
                         <div style={{ padding: "8px 10px", borderRadius: 6, background: "rgba(255,255,255,.03)", border: "1px solid rgba(255,255,255,.07)" }}>
                             <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 700, textTransform: "uppercase", letterSpacing: 1, marginBottom: 6 }}>Base Color for cycle mode</div>
-                            <BcrHsvPicker value={baseColor} onChange={handleBaseChange} />
+                            <BcrHsvPicker value={baseColor} onChange={setBase} onCommit={commitBase} />
                         </div>
                     )}
                     <div style={{ padding: "5px 8px", borderRadius: 5, background: "rgba(250,166,26,.09)", border: "1px solid rgba(250,166,26,.22)", fontSize: 10, color: "#faa61a" }}>
@@ -893,14 +788,14 @@ export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
                         <>
                             <BcrHr />
                             <div style={{ padding: "7px 10px", borderRadius: 6, background: "rgba(255,255,255,.03)", border: "1px solid rgba(255,255,255,.07)" }}>
-                                <BcrHueRadiusSlider value={hueR} onChange={handleHueRChange} />
+                                <BcrHueRadiusSlider value={hueR} onChange={setHueR} onCommit={commitHueR} />
                             </div>
                         </>
                     )}
                     <BcrHr />
                     <div style={{ fontSize: 9, fontWeight: 700, letterSpacing: 1, color: "var(--text-muted)", textTransform: "uppercase" }}>Interval</div>
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                        {PRESET_S.map(p => { const label = p < 60 ? `${p}s` : p < 3600 ? `${p / 60}m` : `${p / 3600}h`; const active = sec === p; return <button key={p} onClick={() => { setSec(p); setSecStr(String(p)); (settings.store as any).bannerIntervalSeconds = p; if (running) { if (S.bcrRotatorTimer) clearTimeout(S.bcrRotatorTimer); S.bcrRotatorTimer = setTimeout(bcrRotateNext, p * 1000); } }} style={{ padding: "3px 8px", borderRadius: 5, fontSize: 10, fontWeight: 600, cursor: "pointer", outline: "none", border: `1px solid ${active ? "rgba(192,132,252,.55)" : "rgba(255,255,255,.07)"}`, background: active ? "rgba(192,132,252,.18)" : "rgba(255,255,255,.03)", color: active ? "#c084fc" : "var(--text-muted)", userSelect: "none" }}>{label}</button>; })}
+                        {PRESET_S.map(p => { const label = p < 60 ? `${p}s` : p < 3600 ? `${p / 60}m` : `${p / 3600}h`; const active = sec === p; return <button key={p} onClick={() => applySec(p)} style={{ padding: "3px 8px", borderRadius: 5, fontSize: 10, fontWeight: 600, cursor: "pointer", outline: "none", border: `1px solid ${active ? "rgba(192,132,252,.55)" : "rgba(255,255,255,.07)"}`, background: active ? "rgba(192,132,252,.18)" : "rgba(255,255,255,.03)", color: active ? "#c084fc" : "var(--text-muted)", userSelect: "none" }}>{label}</button>; })}
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                         <input type="number" min={5} value={secStr} onChange={e => setSecStr(e.target.value)} onBlur={e => handleSecBlur(e.target.value)} onKeyDown={e => e.key === "Enter" && handleSecBlur((e.target as HTMLInputElement).value)} style={{ width: 62, background: "rgba(0,0,0,.4)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 5, color: "#f0e6ff", fontSize: 12, padding: "4px 7px", outline: "none" }} />
@@ -908,10 +803,10 @@ export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
                     </div>
                     <BcrHr />
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        {([["bannerShowToast", "Toast on each change"], ["bannerShowCurrentColor", "Show active color in footer (ColorBanner:)"]] as [keyof typeof settings.store, string][]).map(([key, label]) => (
+                        {([["bannerShowToast", "Toast on each change"], ["bannerShowCurrentColor", "Show active color in footer (ColorBanner:)"]] as ["bannerShowToast" | "bannerShowCurrentColor", string][]).map(([key, label]) => (
                             <div key={key} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                                 <span style={{ fontSize: 11, color: "#f0e6ff" }}>{label}</span>
-                                <BcrToggle value={!!(settings.store as any)[key]} onChange={() => { (settings.store as any)[key] = !(settings.store as any)[key]; void bcrSaveData(); forceUpdate(); }} />
+                                <BcrToggle value={settings.store[key]} onChange={() => { settings.store[key] = !settings.store[key]; void bcrSaveData(); emitNow(); }} />
                             </div>
                         ))}
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -925,15 +820,15 @@ export function BannerTab({ forceUpdate }: { forceUpdate: () => void }) {
                             </span>
                             <BcrToggle value={!!settings.store.bannerNitroCheck} onChange={() => {
                                 const n = !settings.store.bannerNitroCheck;
-                                (settings.store as any).bannerNitroCheck = n;
+                                settings.store.bannerNitroCheck = n;
                                 if (n) { startNitroWatcher(); }
                                 else { stopNitroWatcher(); }
-                                forceUpdate();
+                                emitNow();
                             }} />
                         </div>
                     </div>
                     <BcrHr />
-                    <OnCloseBannerPanel forceUpdate={forceUpdate} />
+                    <OnCloseBannerPanel />
                 </div>
             )}
             {subTab === "favs" && (

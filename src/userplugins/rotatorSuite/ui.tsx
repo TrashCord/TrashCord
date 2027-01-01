@@ -10,10 +10,10 @@ import { Button } from "@components/Button";
 import { Heading } from "@components/Heading";
 import { ModalContent, ModalFooter, ModalHeader, ModalProps, ModalRoot, openModal } from "@utils/modal";
 import { useForceUpdater } from "@utils/react";
-import { React } from "@webpack/common";
-import { settings } from "./settings";
+import { React, TextInput } from "@webpack/common";
+import { reorder, settings } from "./settings";
 import type { TabId } from "./shared";
-import { C, S, bcrIsValidHex, computeRunning, emitNow, guildPronounsTimers, nickTimers, subscribe } from "./shared";
+import { C, S, bcrIsValidHex, countTimers, emitNow, subscribe } from "./shared";
 import { AvatarTab, BannerTab } from "./tabsMedia";
 import { ClanTab, ProfileTab, StatusTab } from "./tabsProfile";
 import { DataTab, NicksTab } from "./tabsServers";
@@ -23,6 +23,7 @@ export function injectCSS() {
     const s = document.createElement("style"); s.id = "rs-css";
     s.textContent = `
 .rs-modal{width:760px;max-width:95vw}
+.rs-modal *{transition:none!important;animation:none!important}
 .rs-modal input:not([type="range"]):not([type="file"]),.rs-modal textarea,.rs-modal select{background-color:rgba(10,0,30,.7)!important;border:1px solid rgba(124,77,255,.35)!important;outline:none!important;box-shadow:none!important;appearance:none!important}
 .rs-modal input:not([type="range"]):not([type="file"]):focus,.rs-modal textarea:focus,.rs-modal select:focus{border-color:#9c67ff!important}
 .rs-tab-bar{display:flex;border-bottom:2px solid rgba(124,77,255,.3);margin-bottom:11px}
@@ -43,10 +44,6 @@ export function injectCSS() {
 .rs-item-input{flex:1;background:rgba(10,0,30,.7);border:1px solid #9c67ff;border-radius:5px;color:#f0eaff;font-size:12px;outline:none;font-family:inherit;min-width:0;caret-color:#9c67ff;padding:1px 6px}
 .rs-status-draft{width:100%;box-sizing:border-box;resize:none;border-radius:6px;font-size:13px;padding:6px 9px;font-family:inherit;line-height:1.4;background:rgba(10,0,30,.85)!important;background-color:rgba(10,0,30,.85)!important;border:1px solid rgba(124,77,255,.45)!important;color:#f0eaff!important;outline:none!important;box-shadow:none!important;appearance:none!important}
 .rs-status-draft:focus{border-color:#9c67ff!important}
-.rs-pill-row{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;min-height:20px}
-.rs-pill{display:flex;align-items:center;gap:4px;padding:3px 9px 3px 11px;border-radius:20px;font-size:12px;font-weight:700;color:#f3e5ff}
-.rs-pill button{background:none;border:none;cursor:pointer;color:rgba(243,229,255,.5);font-size:13px;padding:0;line-height:1}
-.rs-pill button:hover{color:#fff}
 .rs-row{display:flex;gap:7px;align-items:center;margin-top:7px}
 .rs-row>*:first-child{flex:1}
 .rs-empty{font-size:12px;color:#757575;font-style:italic;padding:3px 0}
@@ -59,7 +56,6 @@ export function injectCSS() {
 .rs-card-header{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .rs-card-left{display:flex;align-items:center;gap:7px;min-width:0;flex:1}
 .rs-server-name{font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#e8d5ff;max-width:100%}
-.rs-server-id{display:none}
 .rs-badge{font-size:10px;padding:1px 7px;border-radius:8px;font-weight:700;flex-shrink:0;white-space:nowrap}
 .rs-actions{display:flex;gap:5px;align-items:center;flex-shrink:0}
 .rs-manual-add{border:2px dashed rgba(124,77,255,.25);border-radius:8px;padding:9px;margin:6px 0}
@@ -100,11 +96,6 @@ export function injectCSS() {
 .rs-data-title{font-size:11px;font-weight:800;color:#ffa726;margin-bottom:5px;text-transform:uppercase;letter-spacing:.7px}
 .rs-data-desc{font-size:12px;color:#9e9e9e;margin-bottom:8px;line-height:1.5}
 .rs-master-box{border:2px solid rgba(255,167,38,.35);border-radius:9px;padding:11px 13px;margin-bottom:8px;background:rgba(30,15,5,.5)}
-.rs-master-title{font-size:13px;font-weight:800;color:#f0eaff;margin-bottom:3px}
-.rs-master-sub{font-size:11px;color:#9e9e9e;line-height:1.5}
-.rs-master-state{display:inline-flex;align-items:center;gap:5px;font-size:10px;font-weight:800;padding:2px 9px;border-radius:10px;margin-top:6px;text-transform:uppercase;letter-spacing:.4px}
-.rs-master-on{background:rgba(255,167,38,.15);color:#ffa726;border:1px solid rgba(255,167,38,.4)}
-.rs-master-off{background:rgba(40,20,70,.5);color:#757575;border:1px solid rgba(100,80,140,.28)}
 .rs-warn-box{background:rgba(255,152,0,.08);border:1px solid rgba(255,152,0,.3);border-radius:7px;padding:7px 11px;font-size:11px;color:#ffb74d;margin-top:7px;line-height:1.5}
 .rs-footer-info{flex:1;font-size:11px;color:#9e9e9e;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .rs-footer-info b{color:#ce93d8}
@@ -113,20 +104,17 @@ export function injectCSS() {
 .rs-summary-grid b{color:#ce93d8}
 .rs-nick-expand{margin-top:6px;border-top:1px solid rgba(124,77,255,.18);padding-top:7px}
 .rs-nick-list{display:flex;flex-direction:column;gap:3px;margin-bottom:5px;max-height:150px;overflow-y:auto;padding-right:2px}
-.rs-sec-hdr{display:flex;align-items:center;gap:8px;margin-bottom:6px}
-.rs-sec-hdr-line{flex:1;height:1px}
-.rs-sec-hdr-label{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.8px}
 .rs-settings-panel{border:1px solid rgba(124,77,255,.22);border-radius:9px;padding:8px 10px;margin-bottom:8px;background:rgba(20,5,50,.5)}
 .rs-run-mode-row{display:flex;gap:4px;margin-bottom:4px}
-.rs-run-mode-btn{flex:1;padding:5px 0;border-radius:6px;font-size:11px;font-weight:800;cursor:pointer;border:1.5px solid rgba(80,60,110,.4);background:rgba(15,5,35,.6);color:#5a4a7a;transition:all .15s;text-align:center}
+.rs-run-mode-btn{flex:1;padding:5px 0;border-radius:6px;font-size:11px;font-weight:800;cursor:pointer;border:1.5px solid rgba(80,60,110,.4);background:rgba(15,5,35,.6);color:#5a4a7a;text-align:center}
 .rs-run-mode-btn:hover{border-color:rgba(124,77,255,.5);color:#ce93d8}
 .rs-run-mode-btn.active-all{background:rgba(76,175,80,.12);border-color:#4caf5088;color:#4caf50}
 .rs-run-mode-btn.active-presets{background:rgba(124,77,255,.12);border-color:#9c67ff88;color:#ce93d8}
 .rs-run-mode-btn.active-none{background:rgba(239,83,80,.1);border-color:#ef9a9a66;color:#ef9a9a}
 .rs-preset-check-row{display:flex;flex-direction:column;gap:3px;margin-top:5px;padding:6px 8px;border-radius:7px;background:rgba(10,0,25,.4);border:1px solid rgba(124,77,255,.18)}
-.rs-preset-check-item{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:5px;cursor:pointer;transition:background .12s}
+.rs-preset-check-item{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:5px;cursor:pointer}
 .rs-preset-check-item:hover{background:rgba(124,77,255,.1)}
-.rs-preset-check-box{width:14px;height:14px;border-radius:3px;border:1.5px solid rgba(124,77,255,.5);display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .12s}
+.rs-preset-check-box{width:14px;height:14px;border-radius:3px;border:1.5px solid rgba(124,77,255,.5);display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .rs-preset-check-box.checked{background:#9c67ff;border-color:#9c67ff}
 .rs-preset-check-label{font-size:12px;font-weight:600;flex:1}
 .rs-preset-check-count{font-size:10px;color:#757575}
@@ -140,36 +128,18 @@ export function injectCSS() {
 .rs-preview-emoji-img{width:16px;height:16px;object-fit:contain;flex-shrink:0}
 .rs-preview-text{font-size:12px;color:#b0a0cc;font-style:italic}
 .rs-preview-label{font-size:9px;font-weight:800;color:#9c67ff;text-transform:uppercase;letter-spacing:.9px;margin-bottom:5px}
-.rs-status-dot-indicator{width:10px;height:10px;border-radius:50%;flex-shrink:0}
 .rs-status-type-row{display:flex;gap:4px;flex-wrap:wrap;margin:5px 0}
-.rs-status-type-btn{display:flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;border:1px solid rgba(124,77,255,.3);background:rgba(20,5,50,.6);cursor:pointer;font-size:11px;font-weight:700;color:#b0a0cc;transition:all .15s}
+.rs-status-type-btn{display:flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;border:1px solid rgba(124,77,255,.3);background:rgba(20,5,50,.6);cursor:pointer;font-size:11px;font-weight:700;color:#b0a0cc}
 .rs-status-type-btn:hover{border-color:rgba(124,77,255,.6);color:#f0eaff}
 .rs-status-type-btn.active{border-color:currentColor;color:#f0eaff;background:rgba(124,77,255,.18)}
 .rs-status-type-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
 .rs-entry-status-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;margin-left:1px}
 .rs-preset-tag{font-size:10px;padding:1px 7px;border-radius:8px;background:rgba(124,77,255,.18);color:#ce93d8;font-weight:700;border:1px solid rgba(124,77,255,.28)}
-.rs-preset-section{margin-bottom:6px;border-radius:8px;border:1px solid rgba(124,77,255,.2);overflow:hidden}
-.rs-preset-header{display:flex;align-items:center;justify-content:space-between;padding:5px 10px;background:rgba(124,77,255,.07);cursor:pointer;user-select:none}
-.rs-preset-header:hover{background:rgba(124,77,255,.12)}
-.rs-preset-name{font-size:11px;font-weight:800;color:#ce93d8;text-transform:uppercase;letter-spacing:.5px}
-.rs-preset-count{font-size:10px;background:rgba(124,77,255,.2);border-radius:8px;padding:1px 7px;color:#9575cd}
-.rs-preset-body{padding:4px 6px 6px}
-.rs-no-preset-label{font-size:10px;color:#5a4a7a;font-style:italic;padding:3px 0}
 .rs-add-preset-row{display:flex;gap:5px;margin-top:5px}
 .rs-preset-pill-row{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:7px}
 .ar-card{border-radius:10px;overflow:hidden;margin-bottom:14px;background:var(--background-tertiary);border:1px solid rgba(255,255,255,.07)}
 .ar-card-row{padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.07);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .ar-card-row:last-child{border-bottom:none}
-.ar-toggle{width:34px;height:18px;border-radius:9px;flex-shrink:0;cursor:pointer;position:relative;user-select:none}
-.ar-toggle-knob{position:absolute;top:2px;width:14px;height:14px;border-radius:50%;background:#fff}
-.ar-ext-btn{padding:3px 9px;border-radius:5px;font-size:11px;font-weight:700;cursor:pointer;outline:none;user-select:none}
-.ar-avatar-card{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:8px;margin-bottom:4px;border:1px solid rgba(255,255,255,.07);user-select:none}
-.ar-avatar-card:hover{background:rgba(156,103,255,.06)}
-.ar-avatar-card.ar-drag-over{background:rgba(156,103,255,.09);border-color:#9c67ff}
-.ar-avatar-card.ar-dragging{opacity:.3}
-.ar-icon-btn{width:26px;height:26px;border-radius:6px;flex-shrink:0;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;outline:none}
-.ar-upload-zone{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:12px 8px;border-radius:10px;cursor:pointer;user-select:none}
-.ar-import-zone{width:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:12px 8px;border-radius:10px;cursor:pointer;user-select:none}
 .bcr-sub-tab-bar{display:flex;border-bottom:1px solid rgba(255,255,255,.07);margin:0 -2px 8px}
 .bcr-sub-tab{flex:1;text-align:center;font-size:10px;font-weight:700;padding:5px 0;cursor:pointer;user-select:none;border-bottom:2px solid transparent}
 .bcr-mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:3px;margin-bottom:6px}
@@ -197,9 +167,16 @@ export function useDrag(onReorder: (from: number, to: number) => void) {
         onDragEnd: (e: React.DragEvent) => { e.preventDefault(); dragRef.current = null; setOverIdx(null); },
         onDragLeave: () => { setOverIdx(prev => prev === i ? null : prev); },
     });
+    const over = (i: number) => overIdx === i && dragRef.current !== i;
+    const dragging = (i: number) => dragRef.current === i;
     const cls = (i: number, base: string) =>
-        `${base}${overIdx === i && dragRef.current !== i ? " rs-over" : ""}${dragRef.current === i ? " rs-dragging" : ""}`;
-    return { props, cls };
+        `${base}${over(i) ? " rs-over" : ""}${dragging(i) ? " rs-dragging" : ""}`;
+    return { props, cls, over, dragging };
+}
+export function useMore(total: number) {
+    const [limit, setLimit] = React.useState(30);
+    const onScroll = (e: React.UIEvent<HTMLElement>) => { const el = e.currentTarget; if (limit < total && el.scrollHeight - el.scrollTop - el.clientHeight < 600) setLimit(limit + 30); };
+    return { limit, onScroll };
 }
 export function ConfirmBox({ msg, onConfirm, onCancel }: { msg: string; onConfirm: () => void; onCancel: () => void }) {
     return (
@@ -208,6 +185,56 @@ export function ConfirmBox({ msg, onConfirm, onCancel }: { msg: string; onConfir
             <button className="rs-btn" style={{ background: "#c62828", fontSize: 11, padding: "3px 11px" }} onClick={onConfirm}>Yes, delete</button>
             <button className="rs-btn" style={{ background: "rgba(100,80,140,.35)", fontSize: 11, padding: "3px 11px" }} onClick={onCancel}>Cancel</button>
         </div>
+    );
+}
+export function EditInput({ value, max, onSave, onCancel, style }: { value: string; max?: number; onSave: (v: string) => void; onCancel: () => void; style?: React.CSSProperties }) {
+    return <input autoFocus className="rs-item-input" defaultValue={value} maxLength={max} style={style}
+        onKeyDown={e => { e.stopPropagation(); if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") onCancel(); }}
+        onBlur={e => onSave(e.currentTarget.value.trim())} />;
+}
+export function AddRow({ placeholder, max, onAdd, style, label = "Add", className = "rs-row", children }: { placeholder: string; max?: number; onAdd: (v: string) => boolean | void; style?: React.CSSProperties; label?: string; className?: string; children?: any }) {
+    const [val, setVal] = React.useState("");
+    const add = () => { const v = val.trim(); if (v && onAdd(v) !== false) setVal(""); };
+    return (
+        <div className={className} style={style}>
+            <TextInput value={val} onChange={(v: string) => setVal(max ? v.slice(0, max) : v)} placeholder={placeholder}
+                onKeyDown={(e: React.KeyboardEvent) => { if (e.key === "Enter") add(); }} />
+            <Button size="small" variant="primary" onClick={add} className="rs-btn-sm">{label}</Button>
+            {children}
+        </div>
+    );
+}
+export function StringList({ items, onChange, color, placeholder, empty, clearMsg, max, height, hint, clearTop, counter, rowStyle }: {
+    items: string[]; onChange: (next: string[], reset: boolean) => void;
+    color: string; placeholder: string; empty?: any; clearMsg: string;
+    max?: number; height?: number; hint?: any; clearTop?: boolean; counter?: boolean; rowStyle?: React.CSSProperties;
+}) {
+    const [edit, setEdit] = React.useState<number | null>(null);
+    const [confirm, setConfirm] = React.useState(false);
+    const { props, cls } = useDrag((f, t) => onChange(reorder(items, f, t), true));
+    const clear = items.length > 0 && <button className="rs-clearall" onClick={() => setConfirm(true)}>Clear</button>;
+    return (
+        <>
+            {clearTop && clear && <div className="rs-sec-row" style={{ justifyContent: "flex-end" }}>{clear}</div>}
+            {confirm && <ConfirmBox msg={clearMsg} onConfirm={() => { onChange([], true); setConfirm(false); }} onCancel={() => setConfirm(false)} />}
+            {hint}
+            <div className={height ? undefined : "rs-nick-list"} style={height ? { maxHeight: height, overflowY: "auto", paddingRight: 2 } : undefined}>
+                {items.length === 0 && empty}
+                {items.map((v, i) => (
+                    <div key={`${i}_${v}`} {...props(i)} draggable={edit !== i} className={cls(i, "rs-item rs-item-compact")}>
+                        <span className="rs-drag">⠿</span>
+                        {edit === i
+                            ? <EditInput value={v} max={max} onCancel={() => setEdit(null)}
+                                onSave={n => { setEdit(null); if (n && n !== v) { const next = [...items]; next[i] = n; onChange(next, false); } }} />
+                            : <span className="rs-item-text" style={{ fontWeight: 600, color }} onClick={() => setEdit(i)}>{v}</span>}
+                        {counter && <span style={{ fontSize: 9, color: "#757575" }}>{v.length}/{max}</span>}
+                        <button className="rs-edit-btn" onClick={() => setEdit(i)}>&#9998;</button>
+                        <button className="rs-del-btn" onClick={() => onChange(items.filter((_, j) => j !== i), true)}>&#10005;</button>
+                    </div>
+                ))}
+            </div>
+            <AddRow placeholder={placeholder} max={max} style={rowStyle} onAdd={v => { if (items.includes(v)) return false; onChange([...items, v], false); }}>{!clearTop && clear}</AddRow>
+        </>
     );
 }
 export function CloseX({ onClick }: { onClick: () => void }) {
@@ -234,13 +261,12 @@ export function PanelToggle({ label, description, value, color, onChange, compac
     const activeColor = color ?? C.enabled;
     return (
         <div
-            onClick={() => onChange(!value)}
+            onClick={() => { onChange(!value); emitNow(); }}
             style={{
                 display: "flex", alignItems: "center", justifyContent: "space-between",
                 padding: compact ? "4px 8px" : "7px 10px", borderRadius: 7, marginBottom: compact ? 0 : 4, cursor: "pointer",
                 border: `1px solid ${value ? activeColor + "55" : "rgba(80,60,110,.35)"}`,
                 background: value ? `${activeColor}12` : "rgba(15,5,35,.5)",
-                transition: "border-color .15s, background .15s",
             }}>
             <div style={{ flex: 1, pointerEvents: "none" }}>
                 <span style={{ fontSize: compact ? 11 : 12, fontWeight: 700, color: value ? activeColor : "#a99bc9" }}>{label}</span>
@@ -252,13 +278,12 @@ export function PanelToggle({ label, description, value, color, onChange, compac
                     width: 36, height: 20, borderRadius: 10, position: "relative",
                     background: value ? activeColor : "#1a0f2e",
                     border: `1.5px solid ${value ? activeColor : "#5a4a7a"}`,
-                    transition: "background .18s, border-color .18s",
                 }}>
                     <span style={{
                         position: "absolute", top: 2, left: value ? 17 : 2,
                         width: 13, height: 13, borderRadius: "50%",
                         background: value ? "#fff" : "#8e82ad",
-                        transition: "left .18s, background .18s", display: "block",
+                        display: "block",
                         boxShadow: value ? "0 1px 3px rgba(0,0,0,.4)" : "none",
                     }} />
                 </div>
@@ -271,12 +296,13 @@ export function PanelInterval({ label, description, storeKey, onApply, disabled 
     storeKey: keyof typeof settings.store & string;
     onApply?: () => void; disabled?: boolean;
 }) {
-    const [val, setVal] = React.useState(String((settings.store as any)[storeKey]));
+    const [val, setVal] = React.useState(String(settings.store[storeKey]));
     const commit = () => {
         const n = Math.max(1, parseFloat(val) || 1);
         (settings.store as any)[storeKey] = String(n);
         setVal(String(n));
         onApply?.();
+        emitNow();
     };
     return (
         <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 10px", borderRadius: 7, border: "1px solid rgba(124,77,255,.18)", background: "rgba(20,5,50,.45)", marginBottom: 4, opacity: disabled ? .45 : 1 }}>
@@ -299,14 +325,13 @@ export function PanelInterval({ label, description, storeKey, onApply, disabled 
 export function RndBtn({ value, color, onChange }: { value: boolean; color: string; onChange: (v: boolean) => void }) {
     return (
         <button
-            onClick={() => onChange(!value)}
+            onClick={() => { onChange(!value); emitNow(); }}
             style={{
                 display: "flex", alignItems: "center", gap: 5, padding: "3px 10px",
                 borderRadius: 6, border: `1px solid ${value ? color + "55" : "rgba(80,60,110,.35)"}`,
                 background: value ? `${color}20` : "rgba(15,5,35,.55)",
                 color: value ? color : "#5a4a7a", cursor: "pointer",
                 fontSize: 11, fontWeight: 800, flexShrink: 0,
-                transition: "all .15s",
             }}>
             <span style={{ fontSize: 12 }}>{value ? "⟳" : "→"}</span>
             {value ? "Random" : "Sequential"}
@@ -327,14 +352,13 @@ export function SectionHeader({ label, color, count, enabled, onToggleEnabled, r
             <div style={{ flex: 1, height: 1, background: `${color}33` }} />
             <RndBtn value={rndValue} color={color} onChange={onToggleRnd} />
             <button
-                onClick={() => onToggleEnabled(!enabled)}
+                onClick={() => { onToggleEnabled(!enabled); emitNow(); }}
                 style={{
                     display: "flex", alignItems: "center", gap: 4, padding: "3px 10px",
                     borderRadius: 6, border: `1px solid ${enabled ? ec + "55" : "rgba(80,60,110,.35)"}`,
                     background: enabled ? `${ec}20` : "rgba(15,5,35,.55)",
                     color: enabled ? ec : "#5a4a7a", cursor: "pointer",
                     fontSize: 11, fontWeight: 800, flexShrink: 0,
-                    transition: "all .15s",
                 }}>
                 <span style={{ width: 7, height: 7, borderRadius: "50%", background: enabled ? ec : "#3a2a5a", display: "inline-block", flexShrink: 0 }} />
                 {enabled ? "Enabled" : "Disabled"}
@@ -368,7 +392,7 @@ export function RotatorSuiteModal({ modalProps }: { modalProps: ModalProps }) {
     const foot: [string, string | number, string][] = isGlobalSync
         ? [["Sync", st.globalSyncSeconds, C.data], ...rows.filter(r => r[0] === "Clan" && r[1]).map(r => [r[0], r[2], r[3]] as [string, string | number, string])]
         : rows.filter(r => r[1]).map(r => [r[0], r[2], r[3]] as [string, string | number, string]);
-    const totalActive = nickTimers.size + guildPronounsTimers.size + (S.statusTimer ? 1 : 0) + (S.clanTimer ? 1 : 0) + (S.bioTimer ? 1 : 0) + (S.pronounsTimer ? 1 : 0) + (S.globalNickTimer ? 1 : 0) + (S.globalSyncTimer ? 1 : 0) + (S.arRotatorTimer ? 1 : 0) + (S.bcrRotatorTimer ? 1 : 0);
+    const totalActive = countTimers();
     return (
         <ModalRoot {...modalProps} className="rs-modal">
             <ModalHeader>
@@ -405,13 +429,13 @@ export function RotatorSuiteModal({ modalProps }: { modalProps: ModalProps }) {
                             onClick={() => setTab(t.id)}>{t.label}</button>
                     ))}
                 </div>
-                {tab === "status" && <StatusTab forceUpdate={emitNow} />}
-                {tab === "clan" && <ClanTab forceUpdate={emitNow} />}
-                {tab === "profile" && <ProfileTab forceUpdate={emitNow} />}
-                {tab === "avatar" && <AvatarTab forceUpdate={emitNow} />}
-                {tab === "colorbanner" && <BannerTab forceUpdate={emitNow} />}
-                {tab === "servers" && <NicksTab forceUpdate={emitNow} />}
-                {tab === "data" && <DataTab forceUpdate={emitNow} />}
+                {tab === "status" && <StatusTab />}
+                {tab === "clan" && <ClanTab />}
+                {tab === "profile" && <ProfileTab />}
+                {tab === "avatar" && <AvatarTab />}
+                {tab === "colorbanner" && <BannerTab />}
+                {tab === "servers" && <NicksTab />}
+                {tab === "data" && <DataTab />}
             </ModalContent>
             <ModalFooter>
                 <div style={{ display: "flex", gap: 8, width: "100%", alignItems: "center", flexWrap: "wrap" as const }}>
@@ -439,45 +463,29 @@ export function RotatorSuiteModal({ modalProps }: { modalProps: ModalProps }) {
         </ModalRoot>
     );
 }
-export const RSHeaderIcon = () => (
+export const RSHeaderIcon = ({ running = false }: { running?: boolean }) => (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
         <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
+        {running && <circle cx="18" cy="6" r="4" fill="#9c67ff" stroke="none" />}
     </svg>
 );
-export const RSRunningIcon = () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-        <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
-        <circle cx="18" cy="6" r="4" fill="#9c67ff" stroke="none" />
-    </svg>
-);
-export const RSIdleIcon = () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-        <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
-    </svg>
-);
+const RSRunningIcon = () => <RSHeaderIcon running />;
+export const openPanel = () => openModal(props => <RotatorSuiteModal modalProps={props} />);
+function useRunning() {
+    const [running, setRunning] = React.useState(() => countTimers() > 0);
+    React.useEffect(() => subscribe(() => setRunning(countTimers() > 0)), []);
+    return running;
+}
+const tooltip = (running: boolean) => running ? "Rotator Suite - [Running]" : "Rotator Suite";
 export function RSHeaderButton() {
     const s = settings.use(["showHeaderButton"]);
-    const [running, setRunning] = React.useState<boolean>(() => computeRunning());
-    React.useEffect(() => subscribe(() => setRunning(computeRunning())), []);
+    const running = useRunning();
     if (!s.showHeaderButton) return null;
-    return (
-        <HeaderBarButton
-            icon={running ? RSRunningIcon : RSIdleIcon}
-            tooltip={running ? "Rotator Suite - [Running]" : "Rotator Suite"}
-            onClick={() => openModal(props => <RotatorSuiteModal modalProps={props} />)}
-        />
-    );
+    return <HeaderBarButton icon={running ? RSRunningIcon : RSHeaderIcon} tooltip={tooltip(running)} onClick={openPanel} />;
 }
 export function RSUserAreaButton() {
     const s = settings.use(["showButton"]);
-    const [running, setRunning] = React.useState<boolean>(() => computeRunning());
-    React.useEffect(() => subscribe(() => setRunning(computeRunning())), []);
+    const running = useRunning();
     if (!s.showButton) return null;
-    return (
-        <UserAreaButton
-            tooltipText={running ? "Rotator Suite - [Running]" : "Rotator Suite"}
-            icon={running ? <RSRunningIcon /> : <RSIdleIcon />}
-            onClick={() => openModal(props => <RotatorSuiteModal modalProps={props} />)}
-        />
-    );
+    return <UserAreaButton tooltipText={tooltip(running)} icon={<RSHeaderIcon running={running} />} onClick={openPanel} />;
 }

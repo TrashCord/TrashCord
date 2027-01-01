@@ -15,7 +15,7 @@ import { openPluginModal } from "@components/settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import { findByCodeLazy } from "@webpack";
 import { ApplicationStreamingSettingsStore, ApplicationStreamingStore, ChannelStore, ContextMenuApi, Menu, PermissionsBits, PermissionStore, SearchableSelect, SelectedChannelStore, showToast, useEffect, useState, useStateFromStores, UserStore, VoiceActions } from "@webpack/common";
-import { bindKeybind, IDS, recordAccelerator, unbindKeybind } from "./keybind";
+import { bindKeybind, cancelRecording, IDS, isRecording, recordAccelerator, unbindKeybind } from "./keybind";
 
 const Native = VencordNative.pluginHelpers.FastScreenshare as PluginNative<typeof import("./native")>;
 const startStream = findByCodeLazy('type:"STREAM_START"');
@@ -24,10 +24,9 @@ const StreamPreviewSettings = getUserSettingLazy("voiceAndVideo", "disableStream
 
 type Slot = "main" | "backup";
 type Source = { id: string; name: string; type: "screen" | "window"; };
-type IconProps = { className?: string; width?: number | string; height?: number | string; color?: string; };
+type IconProps = { className?: string; width?: number | string; height?: number | string; color?: string; live?: boolean; };
 
 const MONITOR = "M3 4h18a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6.5l.8 2H17a1 1 0 1 1 0 2H7a1 1 0 1 1 0-2h1.7l.8-2H3a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 6v10h18V6H3z";
-const DANGER = "var(--status-danger, #f23f43)";
 
 const ui = {
     row: { display: "flex", alignItems: "center", gap: 10, marginBottom: 8 },
@@ -37,6 +36,7 @@ const ui = {
     sub: { marginTop: 4, fontSize: 12, color: "var(--text-subtle, var(--text-muted))" }
 };
 
+let running = false;
 let onBackup = false;
 let lastFire = 0;
 
@@ -44,25 +44,10 @@ function notify(message: string, type: string) {
     if (settings.store.toasts) showToast({ text: message, variant: type });
 }
 
-function fail(message: string) {
-    notify(message, "failure");
-}
-
-function isStreaming() {
-    return ApplicationStreamingStore.getCurrentUserActiveStream() != null;
-}
-
-function spammer(): any {
-    try {
-        return (Vencord.Plugins.plugins as any).ScreenshareSpammer;
-    } catch {
-        return undefined;
-    }
-}
-
-function isSpamActive() {
-    return spammer()?.isSpamming === true;
-}
+const fail = (message: string) => notify(message, "failure");
+const isStreaming = () => ApplicationStreamingStore.getCurrentUserActiveStream() != null;
+const spammer = () => (Vencord.Plugins.plugins as any).ScreenshareSpammer;
+const isSpamActive = () => spammer()?.isSpamming === true;
 
 function useSpamActive() {
     const [, tick] = useState(0);
@@ -76,28 +61,51 @@ async function loadSources(withWindows: boolean): Promise<Source[]> {
             types: withWindows ? ["screen", "window"] : ["screen"],
             thumbnailSize: { width: 1, height: 1 }
         });
-        const all: Source[] = (res ?? []).map(x => ({
+        return (res ?? []).map((x): Source => ({
             id: String(x.id),
             name: String(x.name),
             type: String(x.id).startsWith("screen") ? "screen" : "window"
-        }));
-        return [...all.filter(s => s.type === "screen"), ...all.filter(s => s.type === "window")];
+        })).sort((a, b) => a.type.localeCompare(b.type)); // screens first
     } catch {
         return [];
     }
 }
 
+// Both settings pickers mount in the same tick: one enumeration serves them.
+let batch: Promise<Source[]> | null = null;
+
+function loadAll() {
+    if (!batch) {
+        batch = loadSources(true);
+        queueMicrotask(() => { batch = null; });
+    }
+    return batch;
+}
+
 async function resolve(saved: Source | null, fallback: boolean) {
+    if (!saved && !fallback) return;
     const list = await loadSources(saved?.type === "window");
-    const found = saved ? list.find(s => s.id === saved.id) ?? list.find(s => s.name === saved.name) : undefined;
-    return found ?? (fallback ? list[0] ?? null : null);
+    return list.find(s => s.id === saved?.id) ?? list.find(s => s.name === saved?.name) ?? (fallback ? list[0] : undefined);
+}
+
+// One lookup at a time: repeated presses are ignored, stopping or picking a source cancels it.
+let job: { at: number; } | null = null;
+
+async function findSource(saved: Source | null, fallback: boolean, missing: string) {
+    if (job && Date.now() - job.at < 5000) return;
+    const mine = job = { at: Date.now() };
+    const src = await resolve(saved, fallback);
+    if (job !== mine) return;
+    job = null;
+    if (!src) fail(missing);
+    return src;
 }
 
 function useSources() {
     const [sources, setSources] = useState<Source[] | null>(null);
     useEffect(() => {
         let alive = true;
-        loadSources(true).then(list => { if (alive) setSources(list); });
+        loadAll().then(list => { if (alive) setSources(list); });
         return () => { alive = false; };
     }, []);
     return sources;
@@ -108,7 +116,7 @@ function quality() {
     return { preset: s.preset ?? 2, resolution: s.resolution ?? 720, frameRate: s.fps > 0 ? s.fps : 60 };
 }
 
-function play(src: Source) {
+function streamChannel() {
     const channelId = SelectedChannelStore.getVoiceChannelId();
     if (!channelId) return fail("Join a voice channel first");
 
@@ -117,6 +125,12 @@ function play(src: Source) {
     if (!channel.isDM() && !channel.isGroupDM() && !PermissionStore.can(PermissionsBits.STREAM, channel)) {
         return fail("You do not have permission to stream here");
     }
+    return channel;
+}
+
+function play(src: Source) {
+    const channel = streamChannel();
+    if (!channel) return;
 
     const sound = ApplicationStreamingSettingsStore.getState().soundshareEnabled;
 
@@ -129,7 +143,7 @@ function play(src: Source) {
         return;
     }
 
-    startStream(channel.guild_id ?? null, channelId, {
+    startStream(channel.guild_id ?? null, channel.id, {
         pid: null,
         sourceId: src.id,
         sourceName: src.name,
@@ -140,32 +154,41 @@ function play(src: Source) {
 }
 
 function stopCurrent() {
+    job = null;
     const s: any = ApplicationStreamingStore.getCurrentUserActiveStream();
     if (!s) return;
     stopStream(s.guildId ? `guild:${s.guildId}:${s.channelId}:${s.ownerId}` : `call:${s.channelId}:${s.ownerId}`);
 }
 
 async function startMain() {
-    const src = await resolve(settings.store.mainSource, true);
-    if (!src) return fail("No screen source found");
-    play(src);
+    if (!streamChannel()) return;
+    const src = await findSource(settings.store.mainSource, true, "No screen source found");
+    if (src) play(src);
 }
 
-function toggle() {
-    if (isStreaming()) stopCurrent();
-    else void startMain();
-}
+const toggle = () => isStreaming() ? stopCurrent() : void startMain();
 
 function mainKey() {
     if (!isStreaming()) void startMain();
     else if (settings.store.keybindStops) stopCurrent();
 }
 
+// One context shared by overlapping sounds, closed as soon as the last one ends.
+let toneCtx: AudioContext | null = null;
+let sounds = 0;
+
+function closeTone() {
+    toneCtx?.close().catch(() => { });
+    toneCtx = null;
+    sounds = 0;
+}
+
 function playSound(toBackup: boolean) {
     if (!settings.store.backupSound) return;
     try {
-        const ctx = new AudioContext({ sinkId: "communications" } as any);
-        const run = () => {
+        const ctx = toneCtx ??= new AudioContext({ sinkId: "communications" } as any);
+        sounds++;
+        ctx.resume().then(() => {
             const t = ctx.currentTime;
             const [a, b] = toBackup ? [620, 930] : [930, 620];
             const osc = ctx.createOscillator();
@@ -181,20 +204,17 @@ function playSound(toBackup: boolean) {
             gain.connect(ctx.destination);
             osc.start(t);
             osc.stop(t + 0.21);
-            osc.onended = () => ctx.close();
-        };
-        if (ctx.state === "suspended") ctx.resume().then(run).catch(() => ctx.close());
-        else run();
+            osc.onended = () => { if (toneCtx === ctx && !--sounds) closeTone(); };
+        }).catch(() => { if (toneCtx === ctx) closeTone(); });
     } catch { }
 }
 
 async function swap() {
     if (!isStreaming()) return;
     const toBackup = !onBackup;
-    const src = toBackup
-        ? await resolve(settings.store.backupSource, false)
-        : await resolve(settings.store.mainSource, true);
-    if (!src) return fail("Backup source not found. Pick one in the settings");
+    const { mainSource, backupSource } = settings.store;
+    const src = await findSource(toBackup ? backupSource : mainSource, !toBackup, "Backup source not found. Pick one in the settings");
+    if (!src || !isStreaming()) return; // stopped while looking: don't start it again
     onBackup = toBackup;
     playSound(toBackup);
     play(src);
@@ -202,13 +222,12 @@ async function swap() {
 
 function pickMain(src: Source) {
     settings.store.mainSource = src;
+    job = null;
     onBackup = false;
     play(src);
 }
 
-function pickBackup(src: Source) {
-    settings.store.backupSource = src;
-}
+const pickBackup = (src: Source) => { settings.store.backupSource = src; };
 
 const ids = { main: IDS.fssMain, backup: IDS.fssBackup } as const;
 const relay = (slot: Slot) => ({ register: (a: string) => Native.register(slot, a), unregister: () => Native.register(slot, "") });
@@ -224,54 +243,39 @@ function unbindAll() {
 }
 
 function syncKeys() {
+    if (!running) return;
     const { keybindEnabled, keybind, backupEnabled, backupKeybind } = settings.store;
     void bind("main", keybindEnabled ? keybind : "");
     void bind("backup", backupEnabled ? backupKeybind : "");
 }
 
-function scheduleSync() {
-    queueMicrotask(syncKeys);
-}
+const scheduleSync = () => queueMicrotask(syncKeys);
 
 async function recordKeybind(slot: Slot) {
+    if (isRecording()) return;
     unbindAll();
     notify("Press a key combo (Esc to cancel)", "clock");
     const acc = await recordAccelerator();
-    if (!acc) { syncKeys(); return; }
-    if (slot === "main") settings.store.keybind = acc;
-    else settings.store.backupKeybind = acc;
+    if (acc) settings.store[slot === "main" ? "keybind" : "backupKeybind"] = acc;
     syncKeys();
-    notify(`Keybind set to ${acc}`, "success");
+    if (acc) notify(`Keybind set to ${acc}`, "success");
 }
 
-function IconIdle({ className, width = 24, height = 24, color }: IconProps) {
-    const fill = color ?? "currentColor";
+function Icon({ className, width = 24, height = 24, color = "currentColor", live }: IconProps) {
     return (
         <svg className={className} width={width} height={height} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path fill={fill} fillRule="evenodd" clipRule="evenodd" d={MONITOR} />
-            <path fill={fill} d="M10 8.2v5.6a.6.6 0 0 0 .9.5l4.6-2.8a.6.6 0 0 0 0-1l-4.6-2.8a.6.6 0 0 0-.9.5z" />
+            <path fill={color} fillRule="evenodd" clipRule="evenodd" d={MONITOR} />
+            {live
+                ? <rect x="9" y="8" width="6" height="6" rx="1.2" fill="var(--status-danger, #f23f43)" />
+                : <path fill={color} d="M10 8.2v5.6a.6.6 0 0 0 .9.5l4.6-2.8a.6.6 0 0 0 0-1l-4.6-2.8a.6.6 0 0 0-.9.5z" />}
         </svg>
     );
 }
 
-function IconLive({ className, width = 24, height = 24, color }: IconProps) {
-    return (
-        <svg className={className} width={width} height={height} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path fill={color ?? "currentColor"} fillRule="evenodd" clipRule="evenodd" d={MONITOR} />
-            <rect x="9" y="8" width="6" height="6" rx="1.2" fill={DANGER} />
-        </svg>
-    );
-}
+const IconLive = (props: IconProps) => <Icon {...props} live />;
 
 function sourceItems(list: Source[], prefix: string, pick: (s: Source) => void) {
-    return list.map(s => (
-        <Menu.MenuItem
-            key={s.id}
-            id={`${prefix}-${s.id}`}
-            label={s.name}
-            action={() => pick(s)}
-        />
-    ));
+    return list.map(s => <Menu.MenuItem key={s.id} id={`${prefix}-${s.id}`} label={s.name} action={() => pick(s)} />);
 }
 
 function SourceMenu() {
@@ -312,7 +316,7 @@ function SourceMenu() {
     );
 }
 
-function HeaderButton() {
+const HeaderButton = ErrorBoundary.wrap(() => {
     const { showButton, showWhileStreaming } = settings.use(["showButton", "showWhileStreaming"]);
     const streaming = useStateFromStores([ApplicationStreamingStore], isStreaming);
     const spamming = useSpamActive();
@@ -322,41 +326,38 @@ function HeaderButton() {
     return (
         <div style={{ display: "contents" }} onContextMenu={e => ContextMenuApi.openContextMenu(e, () => <SourceMenu />)}>
             <HeaderBarButton
-                icon={streaming ? IconLive : IconIdle}
+                icon={streaming ? IconLive : Icon}
                 tooltip={streaming ? "Stop Stream (right-click for sources)" : "Start Stream (right-click for sources)"}
                 onClick={toggle}
             />
         </div>
     );
-}
-
-const HeaderButtonSafe = ErrorBoundary.wrap(HeaderButton, { noop: true });
+}, { noop: true });
 
 function SourcePicker({ slot }: { slot: Slot; }) {
+    const main = slot === "main";
     const { mainSource, backupSource } = settings.use(["mainSource", "backupSource"]);
     const sources = useSources() ?? [];
-    const current = slot === "main" ? mainSource : backupSource;
+    const current = main ? mainSource : backupSource;
     const options = sources.map(s => ({ label: `${s.type === "screen" ? "Screen" : "Window"}: ${s.name}`, value: s.id }));
     if (current && !sources.some(s => s.id === current.id)) options.unshift({ label: current.name, value: current.id });
 
     return (
         <section>
-            <Heading>{slot === "main" ? "Main source" : "Backup source"}</Heading>
+            <Heading>{main ? "Main source" : "Backup source"}</Heading>
             <Paragraph className={Margins.bottom8}>
-                {slot === "main"
+                {main
                     ? "Started by the button and the keybind. Falls back to the primary screen"
                     : "The source the backup keybind swaps to and back from"}
             </Paragraph>
             <SearchableSelect
-                placeholder={slot === "main" ? "Primary screen (automatic)" : "Select a backup source"}
+                placeholder={main ? "Primary screen (automatic)" : "Select a backup source"}
                 maxVisibleItems={5}
                 options={options}
                 value={current?.id}
                 onChange={(id: string) => {
                     const s = sources.find(x => x.id === id);
-                    if (!s) return;
-                    if (slot === "main") settings.store.mainSource = s;
-                    else settings.store.backupSource = s;
+                    if (s) settings.store[main ? "mainSource" : "backupSource"] = s;
                 }}
                 closeOnSelect
             />
@@ -380,22 +381,6 @@ function KeybindRow({ slot }: { slot: Slot; }) {
     );
 }
 
-function MainPicker() {
-    return <SourcePicker slot="main" />;
-}
-
-function BackupPicker() {
-    return <SourcePicker slot="backup" />;
-}
-
-function MainKeybind() {
-    return <KeybindRow slot="main" />;
-}
-
-function BackupKeybind() {
-    return <KeybindRow slot="backup" />;
-}
-
 export const settings = definePluginSettings({
     showButton: {
         type: OptionType.BOOLEAN,
@@ -407,27 +392,18 @@ export const settings = definePluginSettings({
         description: "Keep the button visible while streaming (left click stops the stream)",
         default: true
     },
-    mainPicker: {
-        type: OptionType.COMPONENT,
-        component: MainPicker
-    },
-    mainSource: {
-        type: OptionType.CUSTOM,
-        default: null as Source | null
-    },
+    mainPicker: { type: OptionType.COMPONENT, component: () => <SourcePicker slot="main" /> },
+    mainSource: { type: OptionType.CUSTOM, default: null as Source | null },
     keybindEnabled: {
         type: OptionType.BOOLEAN,
         description: "Start the stream with a global keybind (works even when Discord is not focused)",
         default: false,
         onChange: scheduleSync
     },
-    keybindRecorder: {
-        type: OptionType.COMPONENT,
-        component: MainKeybind
-    },
+    keybindRecorder: { type: OptionType.COMPONENT, component: () => <KeybindRow slot="main" /> },
     keybind: {
         type: OptionType.STRING,
-        description: "Use 'Set Keybind' in the right-click menu, or type it (e.g. Control+F3). Empty = off. Windows official client: native, key passes through. CustomDiscordClient/macOS/Linux: TCP, key is captured (avoid in-game keys).",
+        description: "Main keybind accelerator",
         default: "Shift+F9",
         hidden: true
     },
@@ -444,16 +420,13 @@ export const settings = definePluginSettings({
     },
     backupPicker: {
         type: OptionType.COMPONENT,
-        component: BackupPicker,
+        component: () => <SourcePicker slot="backup" />,
         hidden() { return !this.store.backupEnabled; }
     },
-    backupSource: {
-        type: OptionType.CUSTOM,
-        default: null as Source | null
-    },
+    backupSource: { type: OptionType.CUSTOM, default: null as Source | null },
     backupKeybindRecorder: {
         type: OptionType.COMPONENT,
-        component: BackupKeybind,
+        component: () => <KeybindRow slot="backup" />,
         hidden() { return !this.store.backupEnabled; }
     },
     backupKeybind: {
@@ -482,18 +455,17 @@ const plugin = definePlugin({
     tags: ["Voice", "Media", "Utility"],
     enabledByDefault: false,
     searchTerms: ["InstantScreenshare", "QuickStream", "ScreenshareKeybind", "BackupStream"],
+    dependencies: ["UserSettingsAPI"],
     settings,
 
     headerBarButton: {
-        icon: IconIdle,
-        render: HeaderButtonSafe,
+        icon: Icon,
+        render: HeaderButton,
         priority: 5
     },
 
     toolboxActions: {
-        "Open FastScreenshare"() {
-            openPluginModal(plugin);
-        }
+        "Open FastScreenshare": () => openPluginModal(plugin)
     },
 
     flux: {
@@ -504,16 +476,20 @@ const plugin = definePlugin({
     },
 
     start() {
+        running = true;
         syncKeys();
     },
 
     stop() {
-        onBackup = false;
+        running = onBackup = false;
+        job = null;
+        cancelRecording();
         unbindAll();
+        closeTone();
     },
 
     onKeybind(slot: Slot) {
-        if (isSpamActive()) return;
+        if (!running || isSpamActive()) return;
         const now = Date.now();
         if (now - lastFire < 300) return;
         lastFire = now;

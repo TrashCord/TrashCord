@@ -60,7 +60,6 @@ export const AR_CIRC_R = 115;
 export const AR_CIRC_D = AR_CIRC_R * 2;
 export const AR_CONT_H = 300;
 export const AR_EXP_S = 512;
-export const AR_GIF_CROP = true;
 export const AR_GIF_S = 256;
 export const AR_GIF_MAX_FRAMES = 100;
 export const AR_ACCEPT = ".jpg,.jpeg,.jfif,.png,.gif,.webp,.avif";
@@ -141,7 +140,18 @@ export const C = {
 export const ACT = "#43a047";
 export const INACT = "#e53935";
 export const GLOBAL_NICK_MIN_MS = 429000;
+export const SAVE_TICK_MS = 30000;
 export const RS_EVAL = "eval ";
+const CLOSE_DEFAULTS = {
+    closeStatusEnabled: false,
+    closeStatusText: "",
+    closeStatusEmoji: "",
+    closeStatusType: "auto" as StatusType,
+    closeClanEnabled: false,
+    closeClanId: "",
+    closeBannerEnabled: false,
+    closeBannerColor: "#111214",
+};
 export const EVAL_SNIPPETS: { cat: string; items: [string, string][] }[] = [
     { cat: "🕐 Time", items: [
         ["HH:MM:SS", "eval var f=t=>(t<10?'0':'')+t,d=new Date();`${f(d.getHours())}:${f(d.getMinutes())}:${f(d.getSeconds())}`"],
@@ -225,12 +235,10 @@ export const S = {
     bcrRotatorTimer: null as ReturnType<typeof setTimeout> | null,
     bcrCachedHue: null as number | null,
     bcrGradientState: null as [number, number, number] | null,
-    bcrMonoBaseHue: null as number | null,
     bcrSeqBaseHue: 0,
     bcrShadeStep: 0,
     bcrShadeDir: 1,
     bcrCurrentColor: null as string | null,
-    bcrOnColorApplied: null as ((hex: string) => void) | null,
     storeCreatedAt: "",
     globalNicks: [] as string[],
     guilds: [] as GuildEntry[],
@@ -280,24 +288,16 @@ export const S = {
     netGuardMultiplier: 1,
     netGuardPaused: false,
     _netHighCount: 0,
-    _consolePatched: false,
-    _origConsoleErr: null as typeof console.error | null,
-    _origConsoleWarn: null as typeof console.warn | null,
     _consoleErrCount: 0,
-    _consoleClearTimer: null as ReturnType<typeof setInterval> | null,
-    _consoleErrHandler: null as ((e: Event) => void) | null,
-    _consoleRejHandler: null as ((e: Event) => void) | null,
-    closeStatusEnabled: false,
-    closeStatusText: "",
-    closeStatusEmoji: "",
-    closeStatusType: "auto" as StatusType,
-    closeClanEnabled: false,
-    closeClanId: "",
-    closeBannerEnabled: false,
-    closeBannerColor: "#111214",
+    ...CLOSE_DEFAULTS,
     statusBlockedUntil: 0,
     statusApplyChain: Promise.resolve() as Promise<void>,
 };
+export const halted = () => !S.pluginActive || S.isManualStop || S.wasInvisible || S.netGuardPaused;
+export const closeConfig = () => Object.fromEntries(Object.keys(CLOSE_DEFAULTS).map(k => [k, S[k]])) as typeof CLOSE_DEFAULTS;
+export function setCloseConfig(c: Partial<typeof CLOSE_DEFAULTS> | null | undefined) {
+    for (const k in CLOSE_DEFAULTS) (S as any)[k] = c?.[k] ?? CLOSE_DEFAULTS[k];
+}
 export const domTagCache = new Map<string, string>();
 export const clanRejected = new Set<string>();
 export const nickTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -326,22 +326,12 @@ export function subscribe(fn: () => void): () => void {
 }
 let emitSig = "";
 let emitTimer: ReturnType<typeof setTimeout> | null = null;
-const uiSig = () => [nickTimers.size, guildPronounsTimers.size, S.statusTimer !== null, S.clanTimer !== null, S.bioTimer !== null, S.pronounsTimer !== null, S.globalNickTimer !== null, S.globalSyncTimer !== null, S.arRotatorTimer !== null, S.bcrRotatorTimer !== null, S.isManualStop, S.wasInvisible, S.netGuardPaused, S.netGuardMultiplier, S.wxCache?.fetchedAt, S.globalStopEndTime, S.pluginActive].join("|");
-export function emitNow() { if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; } emitSig = uiSig(); for (const fn of uiSubscribers) fn(); }
+const TIMER_KEYS = ["statusTimer", "clanTimer", "bioTimer", "pronounsTimer", "globalNickTimer", "globalSyncTimer", "arRotatorTimer", "bcrRotatorTimer"] as const;
+export const countTimers = () => TIMER_KEYS.reduce((n, k) => n + (S[k] ? 1 : 0), nickTimers.size + guildPronounsTimers.size);
+const uiSig = () => [nickTimers.size, guildPronounsTimers.size, ...TIMER_KEYS.map(k => S[k] !== null), S.isManualStop, S.wasInvisible, S.netGuardPaused, S.netGuardMultiplier, S.wxCache?.fetchedAt, S.globalStopEndTime, S.pluginActive].join("|");
+export function emitNow() { cancelEmit(); emitSig = uiSig(); for (const fn of uiSubscribers) fn(); }
 export function emit() { if (emitTimer !== null || !S.pluginActive) return; emitTimer = setTimeout(() => { emitTimer = null; if (uiSig() !== emitSig) emitNow(); }, 300); }
 export function cancelEmit() { if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; } }
-export function computeRunning(): boolean {
-    return nickTimers.size > 0
-        || guildPronounsTimers.size > 0
-        || S.statusTimer !== null
-        || S.clanTimer !== null
-        || S.bioTimer !== null
-        || S.pronounsTimer !== null
-        || S.globalNickTimer !== null
-        || S.globalSyncTimer !== null
-        || S.arRotatorTimer !== null
-        || S.bcrRotatorTimer !== null;
-}
 const writeStore = (): Promise<void> => DataStore.set(SK, {
     createdAt: S.storeCreatedAt, globalNicks: S.globalNicks,
     guilds: S.guilds.map(g => { const { lastNickVal: _, ...rest } = g as any; return rest; }),
@@ -363,7 +353,7 @@ export const saveData = (delay = 800): void => {
     saveTimer = setTimeout(() => { saveTimer = null; void writeStore(); }, delay);
 };
 export const flushSave = (): void => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; void writeStore(); } };
-export const hooks = { netTouch: () => {} };
+export const commit = () => { saveData(); emitNow(); };
 export function bcrIsValidHex(v: string): boolean { return /^#[0-9a-fA-F]{6}$/.test(v); }
 export function bcrHsvToHex(h: number, s: number, v: number): string {
     h = ((h % 360) + 360) % 360; s = Math.max(0, Math.min(1, s)); v = Math.max(0, Math.min(1, v));
@@ -404,13 +394,14 @@ export function bcrBuildBatch(size: number, gen: () => string): string[] {
     while (set.size < size && tries++ < size * 8) set.add(gen());
     return [...set];
 }
-export type LoopKey = "statusTimer" | "clanTimer" | "bioTimer" | "pronounsTimer" | "globalNickTimer" | "globalSyncTimer";
+type LoopKey = "statusTimer" | "clanTimer" | "bioTimer" | "pronounsTimer" | "globalNickTimer" | "globalSyncTimer";
 interface LoopOpts {
     skip: () => boolean;
     enabled: () => boolean;
     ms: () => number;
     tick: () => void;
     save?: boolean;
+    onStop?: () => void;
 }
 export function makeLoop(key: LoopKey, o: LoopOpts) {
     const schedule = () => {
@@ -419,13 +410,14 @@ export function makeLoop(key: LoopKey, o: LoopOpts) {
             S[key] = null;
             if (o.skip()) return;
             o.tick();
-            if (o.save !== false) saveData(1000);
+            if (o.save !== false) saveData(SAVE_TICK_MS);
             if (o.enabled()) schedule();
         }, o.ms());
         emit();
     };
-    const stop = () => { if (S[key]) { clearTimeout(S[key]!); S[key] = null; } emit(); };
-    return { schedule, stop };
+    const stop = () => { if (S[key]) { clearTimeout(S[key]!); S[key] = null; } o.onStop?.(); emit(); };
+    const restart = () => { stop(); if (!halted() && !o.skip() && o.enabled()) schedule(); };
+    return { schedule, stop, restart };
 }
 export function getToken(): string | null { if (!S.cachedToken) S.cachedToken = findByProps("getToken"); return S.cachedToken?.getToken?.() ?? null; }
 export function getGuildStore() { if (!S.cachedGuildStore) S.cachedGuildStore = findByProps("getGuilds"); return S.cachedGuildStore; }
@@ -433,8 +425,8 @@ export function getDiscordGuilds(): { id: string; name: string }[] {
     try { return Object.values(getGuildStore()?.getGuilds?.() ?? {}).map((x: any) => ({ id: x.id, name: x.name })); }
     catch { return []; }
 }
+export const newGuild = (id: string, name: string, manual: boolean): GuildEntry => ({ id, name, nicks: [], enabled: false, seqIndex: 0, manual, nickMode: "both", guildPronouns: [], guildPronounsEnabled: false, guildPronounsSeqIdx: 0, guildPronounsLastVal: null, guildPronounsMode: "both", voiceActivated: false, nickVoiceEnabled: false, pronounsVoiceEnabled: false });
 export function syncGuildsFromDiscord() {
-    for (const { id, name } of getDiscordGuilds())
-        if (!S.guilds.find(g => g.id === id))
-            S.guilds.push({ id, name, nicks: [], enabled: false, seqIndex: 0, manual: false, nickMode: "both", guildPronouns: [], guildPronounsEnabled: false, guildPronounsSeqIdx: 0, guildPronounsLastVal: null, guildPronounsMode: "both", voiceActivated: false, nickVoiceEnabled: false, pronounsVoiceEnabled: false });
+    const known = new Set(S.guilds.map(g => g.id));
+    for (const { id, name } of getDiscordGuilds()) if (!known.has(id)) S.guilds.push(newGuild(id, name, false));
 }

@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-export const SIDED_MOD = /^R(Control|Shift|Alt|Super)$/;
-export const BASE_ID = 0x5D00;
+const SIDED_MOD = /^R(Control|Shift|Alt|Super)$/;
 
 const VK: Record<string, number> = {
     Control: 162, RControl: 163, Shift: 160, RShift: 161, Alt: 164, RAlt: 165, Super: 91, RSuper: 92,
@@ -34,9 +33,8 @@ const MODS: Record<string, string> = {
 
 const DEBOUNCE_MS = 300;
 
-let nextId = BASE_ID;
+let nextId = 0x5D00;
 let supported: boolean | null = null;
-let recording = false;
 let cancelFn: (() => void) | null = null;
 
 const active = new Map<string, number>();
@@ -80,12 +78,7 @@ export function toElectron(accelerator: string): string {
     return accelerator.split("+").map(p => SIDED_MOD.test(p) ? p.slice(1) : p).join("+");
 }
 
-export function matchesAccel(saved: string, fired: string): boolean {
-    if (saved === fired) return true;
-    return toElectron(saved) === fired;
-}
-
-export function canUseNativeKeybinds(): boolean {
+function canUseNativeKeybinds(): boolean {
     if (supported !== null) return supported;
     try {
         const win = DiscordNative?.process?.platform === "win32" && !("VesktopNative" in window);
@@ -98,10 +91,6 @@ export function canUseNativeKeybinds(): boolean {
 }
 
 const utils = () => DiscordNative.nativeModules.requireModule("discord_utils");
-
-function nativeUnregister(id: number) {
-    try { utils().inputEventUnregister(id); } catch { }
-}
 
 function nativeRegister(id: number, accelerator: string, cb: () => void): boolean {
     const keys = toKeys(accelerator);
@@ -129,26 +118,19 @@ export function tryNative(accelerator: string, cb: (accel: string) => void): boo
     if (active.has(acc)) return true;
     if (!canUseNativeKeybinds()) return false;
     const id = nextId++;
-    if (nativeRegister(id, acc, () => cb(acc))) {
-        active.set(acc, id);
-        return true;
-    }
-    return false;
+    if (!nativeRegister(id, acc, () => cb(acc))) return false;
+    active.set(acc, id);
+    return true;
 }
 
-export function hasNative(accelerator: string): boolean {
-    return active.has(accelerator);
-}
-
-export function nativeAccels(): string[] {
-    return [...active.keys()];
-}
+export const hasNative = (accelerator: string) => active.has(accelerator);
+export const nativeAccels = () => [...active.keys()];
 
 export function dropNative(accelerator: string): void {
     const id = active.get(accelerator);
     if (id === undefined) return;
     active.delete(accelerator);
-    nativeUnregister(id);
+    try { utils().inputEventUnregister(id); } catch { }
 }
 
 export function dropAllNative(): void {
@@ -156,14 +138,12 @@ export function dropAllNative(): void {
 }
 
 export function recordAccelerator(): Promise<string | null> {
-    if (recording) return Promise.resolve(null);
-    recording = true;
+    if (cancelFn) return Promise.resolve(null);
     return new Promise(resolve => {
         const held = new Set<string>();
         const finish = (value: string | null) => {
             window.removeEventListener("keydown", down, true);
             window.removeEventListener("keyup", up, true);
-            recording = false;
             cancelFn = null;
             resolve(value);
         };
@@ -188,6 +168,4 @@ export function recordAccelerator(): Promise<string | null> {
     });
 }
 
-export function cancelRecording(): void {
-    if (cancelFn) cancelFn();
-}
+export const cancelRecording = () => cancelFn?.();

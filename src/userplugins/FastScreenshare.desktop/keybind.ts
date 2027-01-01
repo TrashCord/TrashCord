@@ -16,10 +16,9 @@ const VK: Record<string, number> = {
     numadd: 107, numsub: 109, nummult: 106, numdiv: 111, numdec: 110
 };
 
+// Codes named like their VK entry (Space, Tab, Home...) need no mapping.
 const CODE_KEYS: Record<string, string> = {
-    Space: "Space", Enter: "Return", Tab: "Tab", Backspace: "Backspace", Delete: "Delete",
-    Insert: "Insert", Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
-    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", PrintScreen: "PrintScreen",
+    Enter: "Return", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
     Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
     Semicolon: ";", Quote: "'", Comma: ",", Period: "."
 };
@@ -31,11 +30,10 @@ const MODS: Record<string, string> = {
     AltLeft: "Alt", AltRight: "RAlt", MetaLeft: "Super", MetaRight: "RSuper"
 };
 
-const VALID_IDS = new Set<number>(Object.values(IDS));
 const SIDED = /^R(Control|Shift|Alt|Super)$/;
 const active = new Map<number, "native" | "relay">();
 let supported: boolean | null = null;
-let recording = false;
+let cancel: (() => void) | null = null;
 
 function codeToKey(code: string): string | null {
     if (code.startsWith("Key")) return code.slice(3);
@@ -45,7 +43,7 @@ function codeToKey(code: string): string | null {
         const sub = code.slice(6);
         return /^\d$/.test(sub) ? `num${sub}` : NUMPAD[sub] ?? null;
     }
-    return CODE_KEYS[code] ?? null;
+    return CODE_KEYS[code] ?? (VK[code] ? code : null);
 }
 
 function keyToVk(key: string): number | null {
@@ -72,23 +70,19 @@ function toKeys(accelerator: string) {
     return keys;
 }
 
-export function toElectron(accelerator: string) {
-    return accelerator.split("+").map(p => SIDED.test(p) ? p.slice(1) : p).join("+");
-}
+const toElectron = (accelerator: string) => accelerator.split("+").map(p => SIDED.test(p) ? p.slice(1) : p).join("+");
+const utils = () => DiscordNative.nativeModules.requireModule("discord_utils");
 
-export function canUseNativeKeybinds() {
+function canUseNativeKeybinds() {
     if (supported !== null) return supported;
     try {
-        const win = DiscordNative?.process?.platform === "win32" && !("VesktopNative" in window);
-        const u = win ? DiscordNative.nativeModules.requireModule("discord_utils") : null;
+        const u = DiscordNative?.process?.platform === "win32" && !("VesktopNative" in window) ? utils() : null;
         supported = typeof u?.inputEventRegister === "function" && typeof u?.inputEventUnregister === "function";
     } catch {
         supported = false;
     }
     return supported;
 }
-
-const utils = () => DiscordNative.nativeModules.requireModule("discord_utils");
 
 function nativeUnregister(id: number) {
     try { utils().inputEventUnregister(id); } catch { }
@@ -114,15 +108,15 @@ function nativeRegister(id: number, accelerator: string, cb: () => void) {
 }
 
 export async function bindKeybind(id: number, accelerator: unknown, cb: () => void, relay: Relay) {
-    if (!VALID_IDS.has(id)) return false;
     const acc = typeof accelerator === "string" ? accelerator.trim() : "";
     if (!acc || acc.length > 64) {
         await unbindKeybind(id, relay);
         return !acc;
     }
     if (canUseNativeKeybinds() && nativeRegister(id, acc, cb)) {
-        if (active.get(id) !== "native") await relay.unregister();
-        active.set(id, "native");
+        const previous = active.get(id);
+        active.set(id, "native"); // before the await, or an unbind meanwhile would miss it
+        if (previous !== "native") await relay.unregister();
         return true;
     }
     if (active.get(id) === "native") nativeUnregister(id);
@@ -139,20 +133,26 @@ export async function unbindKeybind(id: number, relay: Relay) {
     else await relay.unregister();
 }
 
+export const isRecording = () => cancel !== null;
+export const cancelRecording = () => cancel?.();
+
 export function recordAccelerator(): Promise<string | null> {
-    if (recording) return Promise.resolve(null);
-    recording = true;
+    if (cancel) return Promise.resolve(null);
     return new Promise(resolve => {
         const held = new Set<string>();
+        const block = (e: KeyboardEvent) => {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        };
         const finish = (value: string | null) => {
             window.removeEventListener("keydown", down, true);
             window.removeEventListener("keyup", up, true);
-            recording = false;
+            cancel = null;
             resolve(value);
         };
+        cancel = () => finish(null);
         const down = (e: KeyboardEvent) => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
+            block(e);
             if (e.code === "Escape") return finish(null);
             if (MODS[e.code]) { held.add(e.code); return; }
             const key = codeToKey(e.code);
@@ -161,8 +161,7 @@ export function recordAccelerator(): Promise<string | null> {
             finish([...mods, key].join("+"));
         };
         const up = (e: KeyboardEvent) => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
+            block(e);
             held.delete(e.code);
         };
         window.addEventListener("keydown", down, true);
